@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/shortcut_unlock"
+        android:shortcutId="unlock"
+        android:shortcutLongLabel="@string/shortcut_unlock_long"
+        android:shortcutShortLabel="@string/shortcut_unlock_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="cz.gypri.dilna.UnlockActivity"
+            android:targetPackage="cz.gypri.dilna" />
+    </shortcut>
+    <shortcut
+        android:enabled="true"
+        android:icon="@drawable/shortcut_scan"
+        android:shortcutId="scan"
+        android:shortcutLongLabel="@string/shortcut_scan_long"
+        android:shortcutShortLabel="@string/shortcut_scan_short">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetClass="cz.gypri.dilna.ScannerActivity"
+            android:targetPackage="cz.gypri.dilna" />
+    </shortcut>
+</shortcuts>

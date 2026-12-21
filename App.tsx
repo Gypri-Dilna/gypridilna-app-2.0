@@ -12,7 +12,7 @@ import { User, Chip, AccessLog, InventoryItem, PrintQueueItem } from './types';
 import { PrintQueueModal } from './components/PrintQueueModal';
 import { QuickUnlockModal } from './components/QuickUnlockModal';
 import { UserSettingsModal } from './components/UserSettingsModal';
-import { setupDeepLinkListener } from './mobile';
+import { setupDeepLinkListener, syncNativeSession, consumePendingNativeScan } from './mobile';
 import { Logo } from './components/Logo';
 import { ServerUnavailableScreen } from './components/ServerUnavailableScreen';
 
@@ -276,6 +276,8 @@ const App: React.FC = () => {
                         setUser(data.user);
                         setIsAuthenticated(true);
                         localStorage.setItem('savedUser', JSON.stringify(data.user));
+                        // Share the verified login with the native widget / unlock / scanner screens.
+                        syncNativeSession(token, data.user.username);
                         setIsAuthChecking(false);
                         setIsServerAvailable(true);
                         return;
@@ -305,6 +307,7 @@ const App: React.FC = () => {
         // If token invalid (401/403), demoted, or expired -> clear storage
         localStorage.removeItem('gypri_auth_token');
         localStorage.removeItem('savedUser');
+        syncNativeSession(null);
         setUser(null);
         setIsAuthenticated(false);
         setIsAuthChecking(false);
@@ -484,6 +487,7 @@ const App: React.FC = () => {
         setIsAuthenticated(true);
         if (token) {
             localStorage.setItem('gypri_auth_token', token);
+            syncNativeSession(token, loggedInUser.username);
         }
         localStorage.setItem('savedUser', JSON.stringify(loggedInUser));
         showToast(`Vítejte zpět, ${loggedInUser.username}!`, 'success');
@@ -496,6 +500,7 @@ const App: React.FC = () => {
         setSelectedItem(null);
         localStorage.removeItem('gypri_auth_token');
         localStorage.removeItem('savedUser');
+        syncNativeSession(null);
         showToast('Byli jste úspěšně odhlášeni.', 'success');
     };
 
@@ -800,6 +805,24 @@ const App: React.FC = () => {
         }
         pushHistoryState({ tab: sourceTab || activeTab, itemId: item.id });
     };
+
+    // Native scanner (Android app) hands scanned codes back here: open the item like a web scan would.
+    const openScannedCodeRef = useRef<(code: string) => void>(() => {});
+    openScannedCodeRef.current = async (code: string) => {
+        const item = await handleLookupQrItem(code);
+        if (item) {
+            handleSelectItem(item, 'scanner');
+        } else {
+            showToast(`Položka s kódem "${code}" nebyla nalezena.`, 'error');
+        }
+    };
+    useEffect(() => {
+        if (!isAuthenticated) return;
+        (window as any).gypriOpenScannedCode = (code: string) => openScannedCodeRef.current(code);
+        const pending = consumePendingNativeScan();
+        if (pending) openScannedCodeRef.current(pending);
+        return () => { delete (window as any).gypriOpenScannedCode; };
+    }, [isAuthenticated]);
 
     const handleCloseItemDetail = () => {
         setSelectedItem(null);

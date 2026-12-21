@@ -4,6 +4,8 @@ import { QRCodeSVG } from 'qrcode.react';
 import { CameraIcon, QrCodeIcon, CloseIcon, SearchIcon, WarningIcon } from './icons';
 import { InventoryItem } from '../types';
 import { MobileRemoteScanner } from './MobileRemoteScanner';
+import { NativeScannerPanel } from './NativeScannerPanel';
+import { hasNativeScanner } from '../mobile';
 
 interface QrScannerProps {
     onLookupItem: (qrPayload: string) => Promise<InventoryItem | null>;
@@ -319,6 +321,10 @@ const QrScannerInner: React.FC<QrScannerProps> = ({ onLookupItem, onSelectItem, 
             setErrorMsg(`No item found matching: "${manualCode}"`);
         }
     };
+
+    if (isMobileDevice && hasNativeScanner()) {
+        return <NativeScannerPanel onLookupItem={onLookupItem} onSelectItem={onSelectItem} />;
+    }
 
     if (isMobileDevice) {
         return <MobileRemoteScanner onLookupItem={onLookupItem} onSelectItem={onSelectItem} onClose={onClose} />;

@@ -4,4 +4,49 @@
     <string name="title_activity_main">Gypri Dílna</string>
     <string name="package_name">cz.gypri.dilna</string>
     <string name="custom_url_scheme">cz.gypri.dilna</string>
+
+    <!-- Unlock -->
+    <string name="unlock_label">Odemknout</string>
+    <string name="unlock_in_progress">Odemykám…</string>
+    <string name="unlock_success">Odemčeno</string>
+    <string name="unlock_success_sub">Dveře dílny jsou otevřené.</string>
+    <string name="unlock_failed">Odemčení se nezdařilo</string>
+    <string name="unlock_no_network">Server je nedostupný. Zkontrolujte připojení k internetu.</string>
+    <string name="unlock_no_permission">Nemáte oprávnění k odemykání na dálku.</string>
+    <string name="login_required">Nejste přihlášeni</string>
+    <string name="login_required_sub">Přihlaste se v aplikaci, pak bude odemykání fungovat i z widgetu.</string>
+    <string name="session_expired_sub">Přihlášení vypršelo. Přihlaste se znovu v aplikaci.</string>
+    <string name="action_retry">Zkusit znovu</string>
+    <string name="action_open_app">Otevřít aplikaci</string>
+    <string name="action_log_in">Přihlásit se</string>
+
+    <!-- Scanner -->
+    <string name="scan_label">Skenovat</string>
+    <string name="scanner_title">Skener</string>
+    <string name="scan_mode_local">Na telefonu</string>
+    <string name="scan_mode_pc">Do PC</string>
+    <string name="scan_hint_local">Namiřte na QR kód položky nebo umístění</string>
+    <string name="scan_hint_pc_unpaired">Naskenujte párovací QR kód na obrazovce PC</string>
+    <string name="scan_hint_pc_paired">Spárováno s PC %1$s</string>
+    <string name="scan_unpair">Odpojit</string>
+    <string name="scan_not_found">Kód nenalezen</string>
+    <string name="scan_sent_to_pc">Odesláno na PC</string>
+    <string name="scan_paired">Spárováno s PC</string>
+    <string name="scan_need_pairing">Nejdřív spárujte PC</string>
+    <string name="scan_error">Chyba připojení k serveru</string>
+    <string name="camera_denied_title">Přístup k fotoaparátu je zakázán</string>
+    <string name="camera_denied_sub">Skener potřebuje fotoaparát. Povolte ho v nastavení aplikace.</string>
+    <string name="camera_error">Fotoaparát se nepodařilo spustit</string>
+    <string name="action_allow_camera">Povolit fotoaparát</string>
+    <string name="action_open_settings">Otevřít nastavení</string>
+    <string name="torch">Svítilna</string>
+    <string name="close">Zavřít</string>
+
+    <!-- Widget, shortcuts, tile -->
+    <string name="widget_description">Odemknutí dveří a skener jedním klepnutím</string>
+    <string name="shortcut_unlock_short">Odemknout</string>
+    <string name="shortcut_unlock_long">Odemknout dveře dílny</string>
+    <string name="shortcut_scan_short">Skenovat</string>
+    <string name="shortcut_scan_long">Otevřít QR skener</string>
+    <string name="tile_label">Odemknout dílnu</string>
 </resources>

@@ -62,7 +62,51 @@ export const setNfcUnlockEnabled = (enabled: boolean): void => {
     } catch (e) {
         console.error('Failed to save NFC unlock setting:', e);
     }
+    // NFC tags are handled by the native unlock screen, which reads its own copy of this setting.
+    callNative('setNfcUnlockEnabled', enabled);
 };
+
+// --- Native Android bridge (window.GypriNative, provided by MainActivity) -------------------
+// Lets the native screens (unlock sheet, scanner, widget, quick settings tile) share the login
+// and hand scan results back to the web app. Every call is a no-op in a normal browser.
+
+const nativeBridge = (): any => (typeof window !== 'undefined' ? (window as any).GypriNative : undefined);
+
+const callNative = (method: string, ...args: any[]): any => {
+    try {
+        const bridge = nativeBridge();
+        if (bridge && typeof bridge[method] === 'function') {
+            return bridge[method](...args);
+        }
+    } catch (e) {
+        console.warn(`[mobile.ts] native ${method} failed:`, e);
+    }
+    return undefined;
+};
+
+export const hasNativeScanner = (): boolean => typeof nativeBridge()?.openScanner === 'function';
+export const openNativeScanner = (): void => { callNative('openScanner'); };
+
+export const syncNativeSession = (token: string | null, username?: string | null): void => {
+    if (token) {
+        callNative('setSession', token, username || '');
+        callNative('setNfcUnlockEnabled', isNfcUnlockEnabled());
+    } else {
+        callNative('clearSession');
+    }
+};
+
+export const syncNativePairedPcSession = (sessionId: string | null): void => {
+    callNative('setPairedPcSession', sessionId || '');
+};
+
+export const consumePendingNativeScan = (): string | null => {
+    const code = callNative('consumePendingScanCode');
+    return typeof code === 'string' && code ? code : null;
+};
+
+export const canPinHomeWidget = (): boolean => callNative('canPinWidget') === true;
+export const pinHomeWidget = (): void => { callNative('pinWidget'); };
 
 // User Preference: Require biometrics before unlock (default: false)
 export const isBiometricRequired = (): boolean => {

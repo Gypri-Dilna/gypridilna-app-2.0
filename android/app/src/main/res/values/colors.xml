@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="gd_bg">#1B1F26</color>
+    <color name="gd_darker">#242930</color>
+    <color name="gd_dark">#2F353E</color>
+    <color name="gd_border">#39414D</color>
+    <color name="gd_teal">#3AA398</color>
+    <color name="gd_teal_soft">#263AA398</color>
+    <color name="gd_text">#FAFDFF</color>
+    <color name="gd_muted">#9AA3AF</color>
+    <color name="gd_success">#34D399</color>
+    <color name="gd_success_soft">#2634D399</color>
+    <color name="gd_error">#FB7185</color>
+    <color name="gd_error_soft">#26FB7185</color>
+    <color name="gd_scrim">#99000000</color>
+</resources>

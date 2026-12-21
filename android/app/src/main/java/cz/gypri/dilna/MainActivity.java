@@ -1,7 +1,11 @@
 package cz.gypri.dilna;
 
 import android.Manifest;
+import android.appwidget.AppWidgetManager;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.graphics.Color;
+import android.net.Uri;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -18,6 +22,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.widget.Toast;
 import androidx.core.app.ActivityCompat;
+import androidx.core.splashscreen.SplashScreen;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
@@ -37,11 +42,28 @@ public class MainActivity extends BridgeActivity {
     private GoogleSignInClient googleSignInClient;
     private boolean pendingQuickUnlock = false;
     private PermissionRequest pendingPermissionRequest = null;
+    private boolean webViewConfigured = false;
+    private volatile boolean firstPageLoaded = false;
+    private volatile String currentPageUrl = null;
+    private volatile String pendingScanCode = null;
+    private final long createdAt = System.currentTimeMillis();
+    private static final long MAX_SPLASH_MS = 4000;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        SplashScreen splash = SplashScreen.installSplashScreen(this);
+        // Keep the branded splash until the web app has rendered (max 4 s) instead of a blank screen.
+        splash.setKeepOnScreenCondition(() -> !firstPageLoaded && System.currentTimeMillis() - createdAt < MAX_SPLASH_MS);
+
+        Intent launch = getIntent();
+        boolean routedNatively = routeNativeIntent(launch);
+        if (routedNatively) {
+            // Don't let Capacitor hand the same deep link to the web app as well.
+            setIntent(new Intent(Intent.ACTION_MAIN));
+        }
         super.onCreate(savedInstanceState);
-        checkAndTriggerQuickUnlock(getIntent());
+        setupWebView();
+        if (!routedNatively) checkAndTriggerQuickUnlock(getIntent());
         // Camera permission is NOT requested at launch any more. It is requested only when the
         // scanner page actually asks for the camera (see onPermissionRequest below), so opening
         // the app or using NFC unlock never shows an unrelated camera dialog.
@@ -49,6 +71,10 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onNewIntent(Intent intent) {
+        if (routeNativeIntent(intent)) {
+            super.onNewIntent(new Intent(Intent.ACTION_MAIN));
+            return;
+        }
         super.onNewIntent(intent);
         setIntent(intent);
         if (bridge != null) {
@@ -57,10 +83,52 @@ public class MainActivity extends BridgeActivity {
         checkAndTriggerQuickUnlock(intent);
     }
 
+    /**
+     * Handles deep links that have a native screen:
+     *   gypridilna://item?code=X  -> open item X in the web app (result of the native scanner)
+     *   gypridilna://scan         -> native scanner
+     *   gypridilna://unlock       -> native unlock sheet (when a native session exists)
+     * Returns true when the intent was fully handled here.
+     */
+    private boolean routeNativeIntent(Intent intent) {
+        if (intent == null || intent.getData() == null) return false;
+        Uri data = intent.getData();
+        if (!"gypridilna".equals(data.getScheme())) return false;
+        String host = data.getHost() != null ? data.getHost() : "";
+
+        if ("item".equals(host)) {
+            String code = data.getQueryParameter("code");
+            if (code != null && !code.isEmpty()) deliverScanCode(code);
+            return true;
+        }
+        if ("scan".equals(host)) {
+            startActivity(ScannerActivity.intent(this));
+            return true;
+        }
+        if ((host.contains("unlock")) && NativeSession.isLoggedIn(this)) {
+            startActivity(UnlockActivity.intent(this));
+            return true;
+        }
+        return false;
+    }
+
+    /** Opens a scanned item in the web app, or queues it until the page is ready. */
+    private void deliverScanCode(String code) {
+        pendingScanCode = code;
+        runOnUiThread(() -> {
+            if (bridge == null || bridge.getWebView() == null || !firstPageLoaded) return;
+            String js = "(function(){ if (typeof window.gypriOpenScannedCode === 'function') {" +
+                    " window.gypriOpenScannedCode(" + org.json.JSONObject.quote(code) + "); return 'ok'; } return 'pending'; })();";
+            bridge.getWebView().evaluateJavascript(js, value -> {
+                if (value != null && value.contains("ok")) pendingScanCode = null;
+            });
+        });
+    }
+
     @Override
     public void onResume() {
         super.onResume();
-        setupWebView();
+        setupWebView(); // no-op once configured
         if (pendingQuickUnlock) {
             pendingQuickUnlock = false;
             triggerQuickUnlockInWebView();
@@ -104,9 +172,18 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void setupWebView() {
+        if (webViewConfigured) return;
         if (bridge != null && bridge.getWebView() != null) {
+            webViewConfigured = true;
             WebView webView = bridge.getWebView();
+            // Capacitor always starts on our server (capacitor.config server.url).
+            if (currentPageUrl == null) currentPageUrl = NativeSession.DEFAULT_SERVER_URL + "/";
             WebSettings settings = webView.getSettings();
+
+            // Native feel: dark background (no white flash), no overscroll glow, no long-press buzz.
+            webView.setBackgroundColor(Color.parseColor("#1B1F26"));
+            webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            webView.setHapticFeedbackEnabled(false);
 
             // 1. Remove '; wv' from User-Agent
             String ua = settings.getUserAgentString();
@@ -131,6 +208,7 @@ public class MainActivity extends BridgeActivity {
 
             // 3. Register Native Google Auth Interface into WebView JavaScript
             webView.addJavascriptInterface(new GoogleAuthInterface(), "AndroidGoogleAuth");
+            webView.addJavascriptInterface(new GypriNativeInterface(), "GypriNative");
 
             // 4. WebChromeClient: Handle Google Sign-In popup & WebRTC/Camera permissions
             webView.setWebChromeClient(new WebChromeClient() {
@@ -188,6 +266,24 @@ public class MainActivity extends BridgeActivity {
             settings.setAllowContentAccess(true);
             webView.setWebViewClient(new BridgeWebViewClient(bridge) {
                 @Override
+                public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                    currentPageUrl = url;
+                    super.onPageStarted(view, url, favicon);
+                }
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    super.onPageFinished(view, url);
+                    currentPageUrl = url;
+                    firstPageLoaded = true;
+                    String code = pendingScanCode;
+                    if (code != null) {
+                        // Give React a moment to mount before handing over the scanned code.
+                        view.postDelayed(() -> deliverScanCode(code), 600);
+                    }
+                }
+
+                @Override
                 public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                     if (request != null && request.isForMainFrame()) {
                         showOfflinePage(view);
@@ -232,16 +328,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void openAppSettings() {
-            runOnUiThread(() -> {
-                try {
-                    Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-                    intent.setData(android.net.Uri.fromParts("package", getPackageName(), null));
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(intent);
-                } catch (Exception e) {
-                    Log.e(TAG, "Could not open app settings", e);
-                }
-            });
+            openAppDetailsSettings();
         }
 
         @JavascriptInterface
@@ -250,6 +337,104 @@ public class MainActivity extends BridgeActivity {
                 finishAffinity();
             });
         }
+    }
+
+    /** True when the WebView currently shows our own server (bridge calls from other pages are ignored). */
+    private boolean isTrustedPage() {
+        String url = currentPageUrl;
+        if (url == null) return false;
+        try {
+            Uri page = Uri.parse(url);
+            Uri server = Uri.parse(NativeSession.DEFAULT_SERVER_URL);
+            return "https".equals(page.getScheme()) && server.getHost() != null && server.getHost().equalsIgnoreCase(page.getHost());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String originOf(String url) {
+        Uri u = Uri.parse(url);
+        return u.getScheme() + "://" + u.getHost() + (u.getPort() > 0 ? ":" + u.getPort() : "");
+    }
+
+    /** Bridge used by the web app (window.GypriNative) to talk to the native screens. */
+    public class GypriNativeInterface {
+        @JavascriptInterface
+        public void setSession(String token, String username) {
+            if (!isTrustedPage() || token == null || token.isEmpty()) return;
+            NativeSession.save(MainActivity.this, token, username, originOf(currentPageUrl));
+        }
+
+        @JavascriptInterface
+        public void clearSession() {
+            if (!isTrustedPage()) return;
+            NativeSession.clear(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void openScanner() {
+            if (!isTrustedPage()) return;
+            runOnUiThread(() -> {
+                startActivity(ScannerActivity.intent(MainActivity.this));
+                overridePendingTransition(android.R.anim.fade_in, 0);
+            });
+        }
+
+        @JavascriptInterface
+        public String consumePendingScanCode() {
+            if (!isTrustedPage()) return null;
+            String code = pendingScanCode;
+            pendingScanCode = null;
+            return code;
+        }
+
+        @JavascriptInterface
+        public void setPairedPcSession(String sessionId) {
+            if (!isTrustedPage()) return;
+            NativeSession.setPcSession(MainActivity.this, sessionId);
+        }
+
+        @JavascriptInterface
+        public void setNfcUnlockEnabled(boolean enabled) {
+            if (!isTrustedPage()) return;
+            NativeSession.setNfcUnlockEnabled(MainActivity.this, enabled);
+        }
+
+        @JavascriptInterface
+        public boolean canPinWidget() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false;
+            AppWidgetManager mgr = getSystemService(AppWidgetManager.class);
+            return mgr != null && mgr.isRequestPinAppWidgetSupported();
+        }
+
+        @JavascriptInterface
+        public void pinWidget() {
+            if (!isTrustedPage() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+            runOnUiThread(() -> {
+                AppWidgetManager mgr = getSystemService(AppWidgetManager.class);
+                if (mgr != null && mgr.isRequestPinAppWidgetSupported()) {
+                    mgr.requestPinAppWidget(new ComponentName(MainActivity.this, QuickActionsWidget.class), null, null);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openAppSettings() {
+            openAppDetailsSettings();
+        }
+    }
+
+    private void openAppDetailsSettings() {
+        runOnUiThread(() -> {
+            try {
+                Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.fromParts("package", getPackageName(), null));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(intent);
+            } catch (Exception e) {
+                Log.e(TAG, "Could not open app settings", e);
+            }
+        });
     }
 
     private void startGoogleSignIn(String webClientId) {

@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import { CloseIcon, SuccessIcon, SettingsIcon, KeyIcon } from './icons';
 import { 
     isNativeMobileApp, 
+    canPinHomeWidget,
+    pinHomeWidget,
     isWebNfcSupported, 
     isNfcUnlockEnabled, 
     setNfcUnlockEnabled,
@@ -166,6 +168,25 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                                 <div className="w-11 h-6 bg-slate-800 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-brand-teal" />
                             </label>
                         </div>
+
+                        {/* Home screen widget (Android app only) */}
+                        {canPinHomeWidget() && (
+                            <div className="bg-brand-darker border border-brand-border rounded-xl p-3.5 flex items-center justify-between gap-3">
+                                <div className="space-y-0.5">
+                                    <div className="font-bold text-white">Widget na plochu</div>
+                                    <p className="text-[11px] text-gray-400">
+                                        Odemknutí dveří a skener jedním klepnutím z plochy.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={pinHomeWidget}
+                                    className="px-3.5 py-2 bg-brand-teal hover:bg-brand-teal-hover text-black font-bold text-xs rounded-xl transition flex-shrink-0"
+                                >
+                                    Přidat
+                                </button>
+                            </div>
+                        )}
 
                         {/* Read-Only Server Info */}
                         <div className="bg-brand-darker border border-brand-border rounded-xl p-3 flex items-center justify-between text-[11px] font-mono text-gray-400">
