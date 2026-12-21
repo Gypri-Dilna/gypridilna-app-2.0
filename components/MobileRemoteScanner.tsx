@@ -1,5 +1,6 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
+import { triggerHaptic } from '../mobile';
 import { CameraIcon, QrCodeIcon, SuccessIcon, WarningIcon, DesktopIcon, ExternalLinkIcon } from './icons';
 import { InventoryItem } from '../types';
 
@@ -9,6 +10,8 @@ interface MobileRemoteScannerProps {
     onClose?: () => void;
 }
 
+const READER_ID = 'remote-mobile-reader';
+
 export const MobileRemoteScanner: React.FC<MobileRemoteScannerProps> = ({ onLookupItem, onSelectItem, onClose }) => {
     const [scanMode, setScanMode] = useState<'local' | 'pc'>('local');
     const [pairedSessionId, setPairedSessionId] = useState<string | null>(() => {
@@ -17,10 +20,7 @@ export const MobileRemoteScanner: React.FC<MobileRemoteScannerProps> = ({ onLook
     const [isScanning, setIsScanning] = useState<boolean>(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [scannedItem, setScannedItem] = useState<InventoryItem | null>(null);
-    const [scannedFeedback, setScannedFeedback] = useState<{ title: string; location_code: string; mode: 'pc' | 'local' } | null>(null);
-
-    const [cameraDevices, setCameraDevices] = useState<Array<{ id: string; label: string }>>([]);
-    const [activeCamIndex, setActiveCamIndex] = useState<number>(0);
+    const [scannedFeedback, setScannedFeedback] = useState<{ title: string; location_code: string; mode: 'pc' | 'local' | 'error'; item?: InventoryItem } | null>(null);
 
     const scanModeRef = useRef(scanMode);
     useEffect(() => { scanModeRef.current = scanMode; }, [scanMode]);
@@ -86,309 +86,275 @@ export const MobileRemoteScanner: React.FC<MobileRemoteScannerProps> = ({ onLook
         };
     }, [scanMode, pairedSessionId]);
 
-    // Hardware Zoom and Autofocus Controller
-    const [cameraPermissionState, setCameraPermissionState] = useState<'granted' | 'denied' | 'insecure' | 'not_found' | 'error' | null>(null);
+    // Camera lifecycle
+    // - Opens the camera ONCE: no permission probe and no getCameras() call, both of which
+    //   opened and closed the camera hardware again (each open costs ~0.5-1.5 s on Android).
+    // - Lets the browser pick the main rear camera via facingMode instead of forcing the last
+    //   device in the list (often an ultra-wide/tele/depth lens that cannot focus on a label).
+    // - Uses the phone's native QR detector when available and decodes QR codes only.
+    // - Never leaves a camera running after unmount / restart (stuck "camera in use").
+    type CameraState = 'starting' | 'granted' | 'denied' | 'insecure' | 'not_found' | 'busy' | 'error';
+    const [cameraState, setCameraState] = useState<CameraState>('starting');
+    const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+    const isNativeApp = typeof (window as any).AndroidGoogleAuth !== 'undefined';
+    const canOpenAppSettings = isNativeApp && typeof (window as any).AndroidGoogleAuth?.openAppSettings === 'function';
 
-    const applyHardwareZoomAndFocus = useCallback(() => {
-        try {
-            const videoElem = document.querySelector('#remote-mobile-reader video') as HTMLVideoElement;
-            if (videoElem && videoElem.srcObject) {
-                const stream = videoElem.srcObject as MediaStream;
-                const track = stream.getVideoTracks()?.[0];
+    const startTokenRef = useRef<number>(0);
+    const pendingStartRef = useRef<Promise<unknown> | null>(null);
+    const currentDeviceIdRef = useRef<string | undefined>(undefined);
 
-                if (track) {
-                    const capabilities = (track.getCapabilities ? track.getCapabilities() : {}) as any;
-                    const constraints: any = { advanced: [] };
+    const onLookupItemRef = useRef(onLookupItem);
+    onLookupItemRef.current = onLookupItem;
 
-                    if (capabilities.focusMode && capabilities.focusMode.includes('continuous')) {
-                        constraints.advanced.push({ focusMode: 'continuous' });
-                    }
+    const classifyCameraError = (err: any): CameraState => {
+        const text = `${err?.name || ''} ${err?.message || ''} ${typeof err === 'string' ? err : ''}`.toLowerCase();
+        if (/notallowed|permission|denied|securityerror/.test(text)) return 'denied';
+        if (/notfound|devicesnotfound|requested device not found|no camera/.test(text)) return 'not_found';
+        if (/notreadable|could not start|trackstart|in use|aborterror/.test(text)) return 'busy';
+        return 'error';
+    };
 
-                    if (capabilities.zoom) {
-                        const min = capabilities.zoom.min || 1;
-                        const max = capabilities.zoom.max || 4;
-                        const defaultOptimum = Math.min(max, Math.max(min, 2.0));
-                        constraints.advanced.push({ zoom: defaultOptimum });
-                    }
-
-                    if (capabilities.exposureMode && capabilities.exposureMode.includes('continuous')) {
-                        constraints.advanced.push({ exposureMode: 'continuous' });
-                    }
-
-                    if (constraints.advanced.length > 0) {
-                        track.applyConstraints(constraints).catch(() => {});
-                    }
-                }
-            }
-        } catch (e) {
-            console.warn("Hardware camera constraint error:", e);
+    const stopScanner = useCallback(async () => {
+        const scanner = scannerRef.current;
+        scannerRef.current = null;
+        if (!scanner) return;
+        // If a start() is still in flight, wait for it so we can stop the stream it opens.
+        if (pendingStartRef.current) {
+            try { await pendingStartRef.current; } catch (e) {}
         }
+        try { if (scanner.isScanning) await scanner.stop(); } catch (e) {}
+        try { scanner.clear(); } catch (e) {}
     }, []);
 
-    const startCamera = useCallback(async (targetDeviceId?: string) => {
-        setErrorMsg(null);
-        isProcessingRef.current = false;
+    const applyHardwareZoomAndFocus = (scanner: Html5Qrcode) => {
+        try {
+            const capabilities = scanner.getRunningTrackCapabilities() as any;
+            const advanced: any[] = [];
+            if (capabilities?.focusMode?.includes?.('continuous')) advanced.push({ focusMode: 'continuous' });
+            if (capabilities?.exposureMode?.includes?.('continuous')) advanced.push({ exposureMode: 'continuous' });
+            if (capabilities?.zoom) {
+                const min = capabilities.zoom.min || 1;
+                const max = capabilities.zoom.max || 4;
+                advanced.push({ zoom: Math.min(max, Math.max(min, 2.0)) });
+            }
+            if (advanced.length > 0) {
+                scanner.applyVideoConstraints({ advanced } as any).catch(() => {});
+            }
+        } catch (e) {
+            // Capabilities API not supported (e.g. iOS Safari) - fine, defaults are used.
+        }
+    };
 
-        const container = document.getElementById('remote-mobile-reader');
-        if (!container) return;
+    const refreshVideoDevices = async () => {
+        try {
+            const all = await navigator.mediaDevices.enumerateDevices();
+            setVideoDevices(all.filter(d => d.kind === 'videoinput'));
+        } catch (e) {}
+    };
 
-        // Check for secure context (HTTPS requirement on modern smartphones)
-        const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
-        if (!window.isSecureContext && !isLocalHost) {
-            setCameraPermissionState('insecure');
-            setErrorMsg("Prohlížeč blokuje kameru z důvodu nezabezpečeného připojení HTTP. Připojte se přes HTTPS nebo localhost.");
+    const handleDecoded = async (decodedText: string) => {
+        const lastScannedKey = `${decodedText}_${scanModeRef.current}`;
+        if (lastScannedQrRef.current === lastScannedKey && (Date.now() - lastScannedTimeRef.current < 5000)) {
+            return;
+        }
+        if (isProcessingRef.current) return;
+        isProcessingRef.current = true;
+        lastScannedQrRef.current = lastScannedKey;
+        lastScannedTimeRef.current = Date.now();
+
+        if (decodedText.startsWith('PAIR:')) {
+            const sessionId = decodedText.replace('PAIR:', '').trim();
+            setPairedSessionId(sessionId);
+            localStorage.setItem('gypri_paired_pc_session', sessionId);
+            setScanMode('pc');
+            triggerHaptic('success');
+            setScannedFeedback({
+                title: `Spárováno s PC (${sessionId})`,
+                location_code: 'SPÁROVÁNO ÚSPĚŠNĚ',
+                mode: 'pc'
+            });
+            setTimeout(() => { setScannedFeedback(null); isProcessingRef.current = false; }, 2200);
             return;
         }
 
-        // Gracefully stop previous scanner instance if running
-        if (scannerRef.current) {
-            try {
-                if (scannerRef.current.isScanning) {
-                    await scannerRef.current.stop();
-                }
-            } catch (e) {}
-        }
-        container.innerHTML = '';
-
         try {
-            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                setCameraPermissionState('error');
-                throw new Error("Funkce fotoaparátu není v tomto prohlížeči podporována.");
-            }
+            const item = await onLookupItemRef.current(decodedText);
 
-            // Explicitly request camera permission to trigger OS/browser prompt on modern phones
-            try {
-                const tempStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-                tempStream.getTracks().forEach(t => t.stop());
-                setCameraPermissionState('granted');
-            } catch (permErr: any) {
-                console.warn("Explicit getUserMedia permission check:", permErr);
-                const permStr = (permErr?.name || permErr?.message || String(permErr)).toLowerCase();
-                if (permStr.includes('notallowed') || permStr.includes('permission') || permStr.includes('denied')) {
-                    setCameraPermissionState('denied');
-                    setErrorMsg("Přístup k fotoaparátu byl v prohlížeči nebo v telefonu zamítnut.");
-                    return;
-                } else if (permStr.includes('notfound') || permStr.includes('devicesnotfound')) {
-                    setCameraPermissionState('not_found');
-                    setErrorMsg("V tomto zařízení nebyl nalezen žádný fotoaparát.");
-                    return;
-                }
-            }
-
-            const html5QrCode = new Html5Qrcode("remote-mobile-reader", false);
-            scannerRef.current = html5QrCode;
-
-            // Retrieve all available camera devices
-            let devices: Array<{ id: string; label: string }> = [];
-            try {
-                devices = await Html5Qrcode.getCameras();
-                if (devices && devices.length > 0) {
-                    setCameraDevices(devices.map((d, i) => ({ id: d.id, label: d.label || `Kamera ${i + 1}` })));
-                }
-            } catch (e) {}
-
-            let selectedConstraint: any = { facingMode: "environment" };
-
-            if (targetDeviceId) {
-                selectedConstraint = { deviceId: { exact: targetDeviceId } };
-            } else if (devices && devices.length > 0) {
-                // Default to working Lens 4/4 (last rear camera in device list)
-                const mainLens = devices[devices.length - 1];
-                if (mainLens && mainLens.id) {
-                    selectedConstraint = { deviceId: { exact: mainLens.id } };
-                    setActiveCamIndex(devices.length - 1);
-                }
-            }
-
-            const scanConfig = {
-                fps: 30,
-                qrbox: (w: number, h: number) => {
-                    const size = Math.floor(Math.min(w, h) * 0.72);
-                    return { width: size, height: size };
-                }
-            };
-
-            const handleSuccess = async (decodedText: string) => {
-                const lastScannedKey = `${decodedText}_${scanModeRef.current}`;
-                if (lastScannedQrRef.current === lastScannedKey && (Date.now() - lastScannedTimeRef.current < 5000)) {
-                    return;
-                }
-                lastScannedQrRef.current = lastScannedKey;
-                lastScannedTimeRef.current = Date.now();
-
-                if (decodedText.startsWith('PAIR:')) {
-                    const sessionId = decodedText.replace('PAIR:', '').trim();
-                    setPairedSessionId(sessionId);
-                    localStorage.setItem('gypri_paired_pc_session', sessionId);
-                    setScanMode('pc');
-                    if (typeof window !== 'undefined' && 'vibrate' in navigator) {
-                        try { navigator.vibrate([80, 40, 80]); } catch (e) {}
-                    }
-                    setScannedFeedback({
-                        title: `Spárováno s PC (${sessionId})`,
-                        location_code: 'SPÁROVÁNO ÚSPĚŠNĚ',
-                        mode: 'pc'
-                    });
-                    setTimeout(() => { setScannedFeedback(null); isProcessingRef.current = false; }, 2200);
-                    return;
-                }
-
-                // 1. ALWAYS check database to verify if QR code / location code exists!
-                try {
-                    const item = await onLookupItem(decodedText);
-
-                    if (!item) {
-                        // QR code NOT found in database -> Glow RED edge + Error vibration + Single Toast Card!
-                        if (typeof window !== 'undefined' && 'vibrate' in navigator) {
-                            try { navigator.vibrate([200, 100, 200]); } catch (e) {}
-                        }
-                        setScannedFeedback({
-                            title: `Kód '${decodedText}' nebyl nalezen v databázi!`,
-                            location_code: 'NEEXISTUJE',
-                            mode: 'error'
-                        });
-                        setTimeout(() => {
-                            setScannedFeedback(null);
-                            isProcessingRef.current = false;
-                        }, 3200);
-                        return;
-                    }
-
-                    // 2. QR code IS valid & found in database -> Glow GREEN edge + Send to PC / Local!
-                    if (typeof window !== 'undefined' && 'vibrate' in navigator) {
-                        try { navigator.vibrate([80, 40, 80]); } catch (e) {}
-                    }
-
-                    if (scanModeRef.current === 'pc') {
-                        const targetSession = pairedSessionIdRef.current;
-                        if (!targetSession) {
-                            setErrorMsg("Není spárováno PC. Naskenuj nejprve QR kód na obrazovce počítače.");
-                            setTimeout(() => { setErrorMsg(null); isProcessingRef.current = false; }, 3000);
-                            return;
-                        }
-
-                        const res = await fetch('/api/inventory/remote-scan', {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({
-                                session_id: targetSession,
-                                qr_code: decodedText
-                            })
-                        });
-
-                        if (res.ok) {
-                            setScannedFeedback({
-                                title: item.title,
-                                location_code: `${item.location_code || 'Bez lokace'} (Odesláno na PC)`,
-                                mode: 'pc',
-                                item: item
-                            } as any);
-                            setTimeout(() => { setScannedFeedback(null); isProcessingRef.current = false; }, 2800);
-                        } else {
-                            setErrorMsg("Chyba při odesílání skenu na PC.");
-                            setTimeout(() => { setErrorMsg(null); isProcessingRef.current = false; }, 2500);
-                        }
-                    } else {
-                        // Local Mode
-                        setScannedItem(item);
-                        setScannedFeedback({
-                            title: item.title,
-                            location_code: item.location_code || 'Bez lokace',
-                            mode: 'local',
-                            item: item
-                        } as any);
-                        setTimeout(() => {
-                            setScannedFeedback(null);
-                            isProcessingRef.current = false;
-                        }, 4500);
-                    }
-                } catch (dbErr) {
-                    setErrorMsg("Chyba ověřování v databázi.");
-                    setTimeout(() => { setErrorMsg(null); isProcessingRef.current = false; }, 2500);
-                }
-            };
-
-            await html5QrCode.start(
-                selectedConstraint,
-                scanConfig,
-                handleSuccess,
-                () => {}
-            );
-
-            setIsScanning(true);
-            setCameraPermissionState('granted');
-
-            setTimeout(() => {
-                applyHardwareZoomAndFocus();
-            }, 500);
-
-        } catch (err: any) {
-            console.error("Camera startup error:", err);
-            setIsScanning(false);
-            const errStr = (err?.name || err?.message || String(err)).toLowerCase();
-            if (errStr.includes('notallowed') || errStr.includes('permission') || errStr.includes('denied')) {
-                setCameraPermissionState('denied');
-                setErrorMsg("Přístup k fotoaparátu byl v prohlížeči nebo v telefonu zamítnut.");
-            } else if (errStr.includes('notfound') || errStr.includes('devicesnotfound')) {
-                setCameraPermissionState('not_found');
-                setErrorMsg("V tomto zařízení nebyl nalezen žádný fotoaparát.");
-            } else {
-                setCameraPermissionState('error');
-                setErrorMsg(err.message || "Chyba při spouštění fotoaparátu.");
-            }
-        }
-    }, [onLookupItem, applyHardwareZoomAndFocus]);
-
-    const requestCameraPermissionAndStart = useCallback(async () => {
-        setErrorMsg(null);
-        setCameraPermissionState(null);
-        try {
-            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-                setCameraPermissionState('error');
-                setErrorMsg("Fotoaparát není v tomto prostředí podporován.");
+            if (!item) {
+                triggerHaptic('error');
+                setScannedFeedback({
+                    title: `Kód '${decodedText}' nebyl nalezen v databázi!`,
+                    location_code: 'NEEXISTUJE',
+                    mode: 'error'
+                } as any);
+                setTimeout(() => { setScannedFeedback(null); isProcessingRef.current = false; }, 3200);
                 return;
             }
-            const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
-            stream.getTracks().forEach(t => t.stop());
-            setCameraPermissionState('granted');
-            await startCamera();
-        } catch (permErr: any) {
-            console.warn("Manual permission request error:", permErr);
-            const permStr = (permErr?.name || permErr?.message || String(permErr)).toLowerCase();
-            if (permStr.includes('notallowed') || permStr.includes('permission') || permStr.includes('denied')) {
-                setCameraPermissionState('denied');
-                setErrorMsg("Přístup k fotoaparátu byl zamítnut. V nastavení prohlížeče (ikona zámku u adresy webu) povolte přístup ke kameře a klikněte znova.");
+
+            triggerHaptic('success');
+
+            if (scanModeRef.current === 'pc') {
+                const targetSession = pairedSessionIdRef.current;
+                if (!targetSession) {
+                    setErrorMsg("Není spárováno PC. Naskenuj nejprve QR kód na obrazovce počítače.");
+                    setTimeout(() => { setErrorMsg(null); isProcessingRef.current = false; }, 3000);
+                    return;
+                }
+
+                const res = await fetch('/api/inventory/remote-scan', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ session_id: targetSession, qr_code: decodedText })
+                });
+
+                if (res.ok) {
+                    setScannedFeedback({
+                        title: item.title,
+                        location_code: `${item.location_code || 'Bez lokace'} (Odesláno na PC)`,
+                        mode: 'pc',
+                        item
+                    } as any);
+                    setTimeout(() => { setScannedFeedback(null); isProcessingRef.current = false; }, 2800);
+                } else {
+                    setErrorMsg("Chyba při odesílání skenu na PC.");
+                    setTimeout(() => { setErrorMsg(null); isProcessingRef.current = false; }, 2500);
+                }
             } else {
-                setCameraPermissionState('error');
-                setErrorMsg("Fotoaparát se nepodařilo spustit. Ujistěte se, že není používán jinou aplikací.");
+                setScannedItem(item);
+                setScannedFeedback({
+                    title: item.title,
+                    location_code: item.location_code || 'Bez lokace',
+                    mode: 'local',
+                    item
+                } as any);
+                setTimeout(() => { setScannedFeedback(null); isProcessingRef.current = false; }, 4500);
             }
+        } catch (dbErr) {
+            setErrorMsg("Chyba ověřování v databázi.");
+            setTimeout(() => { setErrorMsg(null); isProcessingRef.current = false; }, 2500);
         }
-    }, [startCamera]);
+    };
+    const handleDecodedRef = useRef(handleDecoded);
+    handleDecodedRef.current = handleDecoded;
 
-    const isCameraStartedRef = useRef(false);
+    const startCamera = useCallback(async (deviceId?: string) => {
+        const token = ++startTokenRef.current;
+        const isCurrent = () => token === startTokenRef.current;
 
+        setErrorMsg(null);
+        setIsScanning(false);
+        setCameraState('starting');
+        isProcessingRef.current = false;
+
+        const isLocalHost = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+        if (!window.isSecureContext && !isLocalHost) {
+            setCameraState('insecure');
+            return;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            setCameraState('error');
+            return;
+        }
+
+        await stopScanner();
+        if (!isCurrent() || !document.getElementById(READER_ID)) return;
+
+        const scanConfig = (videoConstraints: MediaTrackConstraints) => ({
+            fps: 15,
+            qrbox: (w: number, h: number) => {
+                const size = Math.floor(Math.min(w, h) * 0.72);
+                return { width: size, height: size };
+            },
+            // When videoConstraints is set, html5-qrcode uses it instead of the first argument.
+            videoConstraints
+        });
+
+        const resolution = { width: { ideal: 1280 }, height: { ideal: 720 } };
+        const attempts: MediaTrackConstraints[] = deviceId
+            ? [{ ...resolution, deviceId: { exact: deviceId } }]
+            : [
+                { ...resolution, facingMode: { ideal: 'environment' } },
+                { facingMode: 'environment' },
+                {} // any camera at all (tablets / unusual devices)
+            ];
+
+        let lastError: any = null;
+        for (const constraints of attempts) {
+            const scanner = new Html5Qrcode(READER_ID, {
+                verbose: false,
+                formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+                useBarCodeDetectorIfSupported: true
+            });
+            scannerRef.current = scanner;
+            const startPromise = scanner.start(
+                constraints as any,
+                scanConfig(constraints),
+                (text) => { handleDecodedRef.current(text); },
+                () => {}
+            );
+            pendingStartRef.current = startPromise;
+            try {
+                await startPromise;
+                lastError = null;
+            } catch (err) {
+                lastError = err;
+            } finally {
+                if (pendingStartRef.current === startPromise) pendingStartRef.current = null;
+            }
+
+            if (!isCurrent()) {
+                // Unmounted or restarted while the camera was opening: release it right away.
+                if (scannerRef.current === scanner) await stopScanner();
+                else { try { if (scanner.isScanning) await scanner.stop(); scanner.clear(); } catch (e) {} }
+                return;
+            }
+            if (!lastError) {
+                currentDeviceIdRef.current = (scanner.getRunningTrackSettings() as any)?.deviceId;
+                setIsScanning(true);
+                setCameraState('granted');
+                applyHardwareZoomAndFocus(scanner);
+                refreshVideoDevices();
+                return;
+            }
+
+            console.warn('Camera start attempt failed:', constraints, lastError);
+            try { scanner.clear(); } catch (e) {}
+            scannerRef.current = null;
+            const kind = classifyCameraError(lastError);
+            if (kind === 'denied' || kind === 'not_found') break; // retrying with other constraints won't help
+        }
+
+        setCameraState(classifyCameraError(lastError));
+    }, [stopScanner]);
+
+    // Start on mount, release on unmount. Pause while the app/tab is in the background:
+    // Android takes the camera away from hidden pages, which used to leave a frozen/black feed.
     useEffect(() => {
-        if (isCameraStartedRef.current) return;
-        isCameraStartedRef.current = true;
-
         startCamera();
 
-        return () => {
-            isCameraStartedRef.current = false;
-            if (scannerRef.current && scannerRef.current.isScanning) {
-                scannerRef.current.stop().catch(() => {});
+        const handleVisibility = () => {
+            if (document.visibilityState === 'hidden') {
+                startTokenRef.current++;
+                stopScanner();
+                setIsScanning(false);
+            } else {
+                startCamera(currentDeviceIdRef.current);
             }
         };
-    }, []);
+        document.addEventListener('visibilitychange', handleVisibility);
 
-    const handleSwitchLens = () => {
-        if (cameraDevices.length <= 1) return;
-        const nextIndex = (activeCamIndex + 1) % cameraDevices.length;
-        setActiveCamIndex(nextIndex);
-        const nextDevice = cameraDevices[nextIndex];
-        if (nextDevice && nextDevice.id) {
-            startCamera(nextDevice.id);
-        }
+        return () => {
+            document.removeEventListener('visibilitychange', handleVisibility);
+            startTokenRef.current++;
+            stopScanner();
+        };
+    }, [startCamera, stopScanner]);
+
+    const handleSwitchCamera = () => {
+        if (videoDevices.length <= 1) return;
+        const currentIndex = videoDevices.findIndex(d => d.deviceId === currentDeviceIdRef.current);
+        const next = videoDevices[(currentIndex + 1) % videoDevices.length];
+        if (next) startCamera(next.deviceId);
     };
 
     const handleUnpairPC = () => {
@@ -569,35 +535,73 @@ export const MobileRemoteScanner: React.FC<MobileRemoteScannerProps> = ({ onLook
 
                     <div id="remote-mobile-reader" className="w-full h-[340px] max-h-[340px]" />
 
+                    {/* Starting overlay (instead of a black box while the camera opens) */}
+                    {cameraState === 'starting' && (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black z-30 pointer-events-none">
+                            <div className="h-8 w-8 rounded-full border-2 border-brand-teal/25 border-t-brand-teal animate-spin" />
+                            <p className="text-xs font-semibold text-gray-400">Spouštím fotoaparát…</p>
+                        </div>
+                    )}
+
+                    {/* Switch camera (only when the device has more than one) */}
+                    {cameraState === 'granted' && videoDevices.length > 1 && (
+                        <button
+                            type="button"
+                            onClick={handleSwitchCamera}
+                            className="absolute top-3 right-3 z-30 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-black/60 border border-white/15 text-white text-[11px] font-bold active:scale-95 transition"
+                            aria-label="Přepnout fotoaparát"
+                        >
+                            <CameraIcon className="h-3.5 w-3.5" />
+                            Přepnout
+                        </button>
+                    )}
+
                     {/* Camera Permission / Access Error Card Overlay */}
-                    {cameraPermissionState && cameraPermissionState !== 'granted' && (
-                        <div className="absolute inset-2 bg-brand-darker/95 backdrop-blur-md border border-amber-500/40 rounded-xl p-5 text-center flex flex-col items-center justify-center space-y-3 z-40 animate-fadeIn">
+                    {cameraState !== 'starting' && cameraState !== 'granted' && (
+                        <div className="absolute inset-2 bg-brand-darker/95 border border-amber-500/40 rounded-xl p-5 text-center flex flex-col items-center justify-center space-y-3 z-40 animate-fadeIn">
                             <div className="w-12 h-12 rounded-full bg-amber-500/15 text-amber-400 flex items-center justify-center border border-amber-500/30">
                                 <CameraIcon className="w-6 h-6" />
                             </div>
                             <div className="space-y-1">
                                 <h4 className="text-white font-black text-sm">
-                                    {cameraPermissionState === 'denied' && "Přístup k fotoaparátu byl zamítnut"}
-                                    {cameraPermissionState === 'insecure' && "Vyžadováno zabezpečené připojení (HTTPS)"}
-                                    {cameraPermissionState === 'not_found' && "Fotoaparát nebyl nalezen"}
-                                    {cameraPermissionState === 'error' && "Fotoaparát nelze spustit"}
+                                    {cameraState === 'denied' && "Přístup k fotoaparátu je zakázán"}
+                                    {cameraState === 'insecure' && "Vyžadováno zabezpečené připojení (HTTPS)"}
+                                    {cameraState === 'not_found' && "Fotoaparát nebyl nalezen"}
+                                    {cameraState === 'busy' && "Fotoaparát používá jiná aplikace"}
+                                    {cameraState === 'error' && "Fotoaparát nelze spustit"}
                                 </h4>
                                 <p className="text-xs text-gray-300 leading-relaxed max-w-xs mx-auto">
-                                    {cameraPermissionState === 'denied' && "V nastavení prohlížeče (ikona zámku 🔒 u adresy webu nebo v nastavení telefonu) povolte přístup ke kameře a klikněte znova."}
-                                    {cameraPermissionState === 'insecure' && "Prohlížeče na nových telefonech blokují kameru na nezabezpečených HTTP adresách."}
-                                    {cameraPermissionState === 'not_found' && "Ujistěte se, že je kamera v telefonu funkční."}
-                                    {cameraPermissionState === 'error' && "Zavřete ostatní aplikace (fotoaparát/WhatsApp) a klikněte na zkusit znova."}
+                                    {cameraState === 'denied' && (isNativeApp
+                                        ? "Povolte aplikaci Gypri Dílna přístup k fotoaparátu v nastavení telefonu (Aplikace → Gypri Dílna → Oprávnění)."
+                                        : "Klepněte na ikonu zámku u adresy webu, povolte fotoaparát a zkuste to znovu.")}
+                                    {cameraState === 'insecure' && "Prohlížeče blokují kameru na nezabezpečených HTTP adresách."}
+                                    {cameraState === 'not_found' && "Ujistěte se, že je kamera v telefonu funkční."}
+                                    {cameraState === 'busy' && "Zavřete aplikaci, která kameru právě používá (fotoaparát, videohovor), a zkuste to znovu."}
+                                    {cameraState === 'error' && "Zkuste to znovu. Pokud problém trvá, restartujte prohlížeč nebo aplikaci."}
                                 </p>
                             </div>
 
-                            <button
-                                type="button"
-                                onClick={requestCameraPermissionAndStart}
-                                className="px-4 py-2.5 bg-brand-teal hover:bg-brand-teal-hover text-black font-extrabold text-xs rounded-xl shadow-lg shadow-brand-teal/20 transition active:scale-95 flex items-center gap-2"
-                            >
-                                <CameraIcon className="w-4 h-4" />
-                                <span>Povolit fotoaparát a zkusit znova</span>
-                            </button>
+                            <div className="flex flex-col items-center gap-2">
+                                {cameraState !== 'insecure' && cameraState !== 'not_found' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => startCamera()}
+                                        className="px-4 py-2.5 bg-brand-teal hover:bg-brand-teal-hover text-black font-extrabold text-xs rounded-xl transition active:scale-95 flex items-center gap-2"
+                                    >
+                                        <CameraIcon className="w-4 h-4" />
+                                        <span>Zkusit znovu</span>
+                                    </button>
+                                )}
+                                {cameraState === 'denied' && canOpenAppSettings && (
+                                    <button
+                                        type="button"
+                                        onClick={() => (window as any).AndroidGoogleAuth.openAppSettings()}
+                                        className="px-4 py-2 text-xs font-bold text-gray-300 hover:text-white transition"
+                                    >
+                                        Otevřít nastavení aplikace
+                                    </button>
+                                )}
+                            </div>
                         </div>
                     )}
 

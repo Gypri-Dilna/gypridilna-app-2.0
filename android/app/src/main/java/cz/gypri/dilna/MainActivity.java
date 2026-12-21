@@ -42,14 +42,9 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         checkAndTriggerQuickUnlock(getIntent());
-        requestCameraPermissionIfNeeded();
-    }
-
-    private void requestCameraPermissionIfNeeded() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            Log.d(TAG, "Requesting CAMERA permission on first launch");
-            ActivityCompat.requestPermissions(this, new String[]{Manifest.permission.CAMERA}, RC_CAMERA_PERMISSION);
-        }
+        // Camera permission is NOT requested at launch any more. It is requested only when the
+        // scanner page actually asks for the camera (see onPermissionRequest below), so opening
+        // the app or using NFC unlock never shows an unrelated camera dialog.
     }
 
     @Override
@@ -158,17 +153,23 @@ public class MainActivity extends BridgeActivity {
                             }
                         }
 
-                        if (needsCamera) {
-                            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                Log.d(TAG, "Camera permission already granted -> granting WebView request");
-                                request.grant(request.getResources());
-                            } else {
-                                Log.d(TAG, "Camera permission not granted -> requesting runtime permission");
-                                pendingPermissionRequest = request;
-                                ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.CAMERA}, RC_CAMERA_PERMISSION);
-                            }
+                        // The web app only ever needs the camera; anything else (microphone, protected
+                        // media, MIDI) is denied instead of being granted blindly.
+                        if (!needsCamera) {
+                            request.deny();
+                            return;
+                        }
+
+                        if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                            Log.d(TAG, "Camera permission already granted -> granting WebView request");
+                            request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                         } else {
-                            request.grant(request.getResources());
+                            Log.d(TAG, "Camera permission not granted -> requesting runtime permission");
+                            if (pendingPermissionRequest != null && pendingPermissionRequest != request) {
+                                pendingPermissionRequest.deny();
+                            }
+                            pendingPermissionRequest = request;
+                            ActivityCompat.requestPermissions(MainActivity.this, new String[]{Manifest.permission.CAMERA}, RC_CAMERA_PERMISSION);
                         }
                     });
                 }
@@ -226,6 +227,20 @@ public class MainActivity extends BridgeActivity {
         public void signInWithGoogle(String webClientId) {
             runOnUiThread(() -> {
                 startGoogleSignIn(webClientId);
+            });
+        }
+
+        @JavascriptInterface
+        public void openAppSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    intent.setData(android.net.Uri.fromParts("package", getPackageName(), null));
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(intent);
+                } catch (Exception e) {
+                    Log.e(TAG, "Could not open app settings", e);
+                }
             });
         }
 
@@ -314,7 +329,7 @@ public class MainActivity extends BridgeActivity {
                 if (pendingPermissionRequest != null) {
                     runOnUiThread(() -> {
                         if (pendingPermissionRequest != null) {
-                            pendingPermissionRequest.grant(pendingPermissionRequest.getResources());
+                            pendingPermissionRequest.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
                             pendingPermissionRequest = null;
                         }
                     });
