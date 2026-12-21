@@ -129,6 +129,8 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         setupWebView(); // no-op once configured
+        UpdateManager.resumePendingInstall(this);
+        if (firstPageLoaded) UpdateManager.checkInBackground(this);
         if (pendingQuickUnlock) {
             pendingQuickUnlock = false;
             triggerQuickUnlockInWebView();
@@ -275,6 +277,10 @@ public class MainActivity extends BridgeActivity {
                 public void onPageFinished(WebView view, String url) {
                     super.onPageFinished(view, url);
                     currentPageUrl = url;
+                    if (!firstPageLoaded) {
+                        // Look for a new release once the app is on screen (throttled to every 6 h).
+                        view.postDelayed(() -> UpdateManager.checkInBackground(MainActivity.this), 1500);
+                    }
                     firstPageLoaded = true;
                     String code = pendingScanCode;
                     if (code != null) {
@@ -422,6 +428,17 @@ public class MainActivity extends BridgeActivity {
         public void openAppSettings() {
             openAppDetailsSettings();
         }
+
+        @JavascriptInterface
+        public String getAppVersion() {
+            return UpdateManager.currentVersionName(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void checkForUpdates() {
+            if (!isTrustedPage()) return;
+            runOnUiThread(() -> UpdateManager.checkNow(MainActivity.this));
+        }
     }
 
     private void openAppDetailsSettings() {
@@ -488,7 +505,7 @@ public class MainActivity extends BridgeActivity {
                 if (code == 10) {
                     msg = "Chyba konfigurace Google (kód 10): Zkontrolujte SHA-1 otisk certifikátu v Google Cloud Console.";
                 } else if (code == 12500) {
-                    msg = "Chyba Google Play Services (kód 12500). Zkuste to znovu.";
+                    msg = "Přihlášení přes Google na tomto zařízení selhalo (kód 12500). Aktualizujte Služby Google Play, nebo se přihlaste heslem.";
                 }
                 final String finalMsg = msg;
                 runOnUiThread(() -> {

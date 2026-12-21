@@ -106,6 +106,11 @@ export const consumePendingNativeScan = (): string | null => {
 };
 
 export const canPinHomeWidget = (): boolean => callNative('canPinWidget') === true;
+export const getNativeAppVersion = (): string | null => {
+    const v = callNative('getAppVersion');
+    return typeof v === 'string' && v ? v : null;
+};
+export const checkNativeUpdates = (): void => { callNative('checkForUpdates'); };
 export const pinHomeWidget = (): void => { callNative('pinWidget'); };
 
 // User Preference: Require biometrics before unlock (default: false)

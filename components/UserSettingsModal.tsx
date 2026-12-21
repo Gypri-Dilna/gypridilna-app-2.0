@@ -5,6 +5,8 @@ import {
     isNativeMobileApp, 
     canPinHomeWidget,
     pinHomeWidget,
+    getNativeAppVersion,
+    checkNativeUpdates,
     isWebNfcSupported, 
     isNfcUnlockEnabled, 
     setNfcUnlockEnabled,
@@ -184,6 +186,25 @@ export const UserSettingsModal: React.FC<UserSettingsModalProps> = ({
                                     className="px-3.5 py-2 bg-brand-teal hover:bg-brand-teal-hover text-black font-bold text-xs rounded-xl transition flex-shrink-0"
                                 >
                                     Přidat
+                                </button>
+                            </div>
+                        )}
+
+                        {/* App version + update check (Android app only) */}
+                        {getNativeAppVersion() && (
+                            <div className="bg-brand-darker border border-brand-border rounded-xl p-3.5 flex items-center justify-between gap-3">
+                                <div className="space-y-0.5">
+                                    <div className="font-bold text-white">Verze aplikace {getNativeAppVersion()}</div>
+                                    <p className="text-[11px] text-gray-400">
+                                        Nové verze se stahují z GitHubu a před instalací se ověří.
+                                    </p>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={checkNativeUpdates}
+                                    className="px-3.5 py-2 bg-brand-darker hover:bg-slate-800 text-white font-bold text-xs rounded-xl transition border border-brand-border flex-shrink-0"
+                                >
+                                    Zkontrolovat
                                 </button>
                             </div>
                         )}
