@@ -40,6 +40,7 @@ public class UnlockActivity extends AppCompatActivity {
     private View actions;
     private TextView primary;
     private TextView secondary;
+    private SlideToUnlockView slider;
     private boolean inFlight = false;
     private boolean closing = false;
 
@@ -70,6 +71,15 @@ public class UnlockActivity extends AppCompatActivity {
         actions = findViewById(R.id.unlock_actions);
         primary = findViewById(R.id.unlock_primary);
         secondary = findViewById(R.id.unlock_secondary);
+        slider = findViewById(R.id.unlock_slider);
+        slider.setLabel(getString(R.string.unlock_slider_label));
+        slider.setOnUnlockListener(() -> {
+            // Let the knob land at the end, then switch to the progress state.
+            handler.postDelayed(() -> {
+                slider.animate().alpha(0f).setDuration(150).withEndAction(() -> slider.setVisibility(View.INVISIBLE)).start();
+                startUnlock();
+            }, 220);
+        });
 
         findViewById(R.id.unlock_root).setOnClickListener(v -> close());
         getOnBackPressedDispatcher().addCallback(this, new androidx.activity.OnBackPressedCallback(true) {
@@ -83,7 +93,30 @@ public class UnlockActivity extends AppCompatActivity {
         sheet.post(() -> sheet.animate().translationY(0f).setDuration(260)
                 .setInterpolator(new DecelerateInterpolator(2f)).start());
 
-        startUnlock();
+        if (fromNfc) {
+            // Tapping a tag is already a deliberate action: unlock straight away.
+            startUnlock();
+        } else {
+            // Widget, app shortcut and quick settings tile: confirm with the slider first.
+            showConfirm();
+        }
+    }
+
+    private void showConfirm() {
+        if (!NativeSession.isLoggedIn(this)) {
+            startUnlock(); // shows the "not logged in" state
+            return;
+        }
+        tint(R.color.gd_teal, R.color.gd_teal_soft);
+        icon.setImageResource(R.drawable.ic_lock_closed);
+        progress.setVisibility(View.GONE);
+        title.setText(R.string.unlock_confirm_title);
+        String user = NativeSession.username(this);
+        subtitle.setText(user != null ? user : "");
+        actions.setVisibility(View.GONE);
+        slider.setAlpha(1f);
+        slider.setVisibility(View.VISIBLE);
+        slider.reset();
     }
 
     private static boolean isNfcLaunch(Intent intent) {
@@ -160,6 +193,7 @@ public class UnlockActivity extends AppCompatActivity {
     private void showError(int iconRes, String titleText, String subText, boolean canRetry) {
         tint(R.color.gd_error, R.color.gd_error_soft);
         progress.setVisibility(View.GONE);
+        if (slider != null) slider.setVisibility(View.GONE);
         icon.setImageResource(iconRes);
         title.setText(titleText);
         subtitle.setText(subText);

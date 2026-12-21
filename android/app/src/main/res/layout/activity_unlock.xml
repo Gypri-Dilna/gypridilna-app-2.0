@@ -76,6 +76,13 @@
             android:textColor="@color/gd_muted"
             android:textSize="14sp" />
 
+        <cz.gypri.dilna.SlideToUnlockView
+            android:id="@+id/unlock_slider"
+            android:layout_width="match_parent"
+            android:layout_height="64dp"
+            android:layout_marginTop="24dp"
+            android:visibility="gone" />
+
         <LinearLayout
             android:id="@+id/unlock_actions"
             android:layout_width="match_parent"

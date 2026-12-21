@@ -8,6 +8,8 @@
     <!-- Unlock -->
     <string name="unlock_label">Odemknout</string>
     <string name="unlock_in_progress">Odemykám…</string>
+    <string name="unlock_confirm_title">Odemknout dílnu</string>
+    <string name="unlock_slider_label">Potáhněte pro odemčení</string>
     <string name="unlock_success">Odemčeno</string>
     <string name="unlock_success_sub">Dveře dílny jsou otevřené.</string>
     <string name="unlock_failed">Odemčení se nezdařilo</string>
