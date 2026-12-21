@@ -164,7 +164,36 @@ import jwt
 from datetime import datetime, timezone, timedelta, time as time_obj
 from functools import wraps
 
-JWT_SECRET = os.environ.get('JWT_SECRET', 'gypri_dilna_super_secret_jwt_key_2026')
+import secrets
+
+def load_jwt_secret() -> str:
+    """JWT signing key: JWT_SECRET env var, else a random key kept next to the DB.
+
+    The key file is created once on first start, so tokens survive restarts but
+    the key is never stored in the source code.
+    """
+    env_secret = os.environ.get('JWT_SECRET', '').strip()
+    if env_secret:
+        return env_secret
+    key_path = os.path.join(basedir, 'jwt_secret.key')
+    try:
+        with open(key_path, 'r', encoding='utf-8') as fh:
+            existing = fh.read().strip()
+            if existing:
+                return existing
+    except FileNotFoundError:
+        pass
+    new_secret = secrets.token_urlsafe(64)
+    with open(key_path, 'w', encoding='utf-8') as fh:
+        fh.write(new_secret)
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
+    print(f"Generated new JWT secret at {key_path}")
+    return new_secret
+
+JWT_SECRET = load_jwt_secret()
 
 def create_user_token(user):
     payload = {
@@ -239,6 +268,16 @@ def require_perm(perm_key):
         return decorated
     return decorator
 
+def check_inventory_edit_permission():
+    """Returns an error response if the caller may not edit inventory, else None."""
+    user = get_auth_user_from_request()
+    if not user:
+        return jsonify({'error': 'Unauthorized', 'message': 'Chybějící nebo neplatný bezpečnostní token.'}), 401
+    if not user.is_admin and not json.loads(user.permissions or '{}').get('inventory_edit'):
+        return jsonify({'error': 'Forbidden', 'message': 'Chybí oprávnění pro úpravu inventáře.'}), 403
+    request.current_user = user
+    return None
+
 # --- API Endpoints ---
 
 @app.route('/api/me', methods=['GET'])
@@ -300,41 +339,60 @@ def login():
     
     return jsonify({'status': 'error', 'message': 'Neplatné uživatelské jméno nebo heslo.'}), 401
 
-import ssl
+import urllib.error
 import urllib.parse
+import urllib.request
+
+GOOGLE_ISSUERS = ('accounts.google.com', 'https://accounts.google.com')
+
+def get_configured_google_client_id() -> str:
+    setting = SystemSetting.query.filter_by(key='google_client_id').first()
+    if setting and setting.value:
+        return setting.value.strip()
+    return os.environ.get('GOOGLE_CLIENT_ID', '').strip()
 
 def verify_google_token(credential_str: str):
+    """Verify a Google ID token with Google's tokeninfo endpoint.
+
+    The token is only accepted if Google confirms it (signature + expiry),
+    it was issued for this app's Client ID and the e-mail is verified.
+    There is deliberately no offline fallback: decoding a JWT without
+    checking its signature would let anyone forge a login.
+    """
     if not credential_str:
         return None
 
-    token_clean = credential_str.strip()
+    client_id = get_configured_google_client_id()
+    if not client_id:
+        print("[GOOGLE OAUTH WARN] Google Client ID is not configured; refusing Google login.")
+        return None
 
-    # 1. Try Google TokenInfo API (URL-encoded with SSL fallback)
     try:
-        quoted_token = urllib.parse.quote(token_clean)
+        quoted_token = urllib.parse.quote(credential_str.strip())
         url = f"https://oauth2.googleapis.com/tokeninfo?id_token={quoted_token}"
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        ctx = ssl._create_unverified_context() if hasattr(ssl, '_create_unverified_context') else None
-        with urllib.request.urlopen(req, timeout=6, context=ctx) as response:
-            if response.status == 200:
-                resp_data = json.loads(response.read().decode('utf-8'))
-                email = resp_data.get('email')
-                if email:
-                    return {'email': email, 'picture': resp_data.get('picture')}
+        req = urllib.request.Request(url, headers={'User-Agent': 'GypriDilna/2.0'})
+        with urllib.request.urlopen(req, timeout=6) as response:
+            if response.status != 200:
+                return None
+            resp_data = json.loads(response.read().decode('utf-8'))
     except Exception as e:
         print("[GOOGLE OAUTH WARN] TokenInfo API check failed:", e)
+        return None
 
-    # 2. Fallback to local JWT decoding (PyJWT)
-    try:
-        payload = jwt.decode(token_clean, options={"verify_signature": False})
-        email = payload.get('email')
-        if email:
-            print(f"[GOOGLE OAUTH SUCCESS] Verified via PyJWT payload: {email}")
-            return {'email': email, 'picture': payload.get('picture')}
-    except Exception as e:
-        print("[GOOGLE OAUTH WARN] PyJWT decode failed:", e)
+    if resp_data.get('aud') != client_id:
+        print("[GOOGLE OAUTH WARN] Token audience does not match configured Client ID.")
+        return None
+    if resp_data.get('iss') not in GOOGLE_ISSUERS:
+        print("[GOOGLE OAUTH WARN] Unexpected token issuer:", resp_data.get('iss'))
+        return None
+    if str(resp_data.get('email_verified', '')).lower() != 'true':
+        print("[GOOGLE OAUTH WARN] Google e-mail is not verified.")
+        return None
 
-    return None
+    email = resp_data.get('email')
+    if not email:
+        return None
+    return {'email': email, 'picture': resp_data.get('picture')}
 
 @app.route('/api/google-login', methods=['POST'])
 def google_login():
@@ -515,6 +573,8 @@ def remove_diacritics(text: str) -> str:
 @app.route('/api/chips', methods=['GET', 'POST'])
 def manage_chips():
     if request.method == 'GET':
+        if not get_auth_user_from_request():
+            return jsonify({'error': 'Unauthorized', 'message': 'Chybějící nebo neplatný bezpečnostní token.'}), 401
         chips = Chip.query.order_by(Chip.name).all()
         return jsonify([serialize_chip(c) for c in chips])
     
@@ -572,6 +632,11 @@ def manage_single_chip(chip_id):
 @app.route('/api/logs', methods=['GET', 'DELETE'])
 def manage_logs():
     if request.method == 'GET':
+        user = get_auth_user_from_request()
+        if not user:
+            return jsonify({'error': 'Unauthorized', 'message': 'Chybějící nebo neplatný bezpečnostní token.'}), 401
+        if not user.is_admin and not json.loads(user.permissions or '{}').get('view_logs'):
+            return jsonify({'error': 'Forbidden', 'message': 'Chybí oprávnění pro prohlížení logů.'}), 403
         limit = request.args.get('limit', type=int)
         query = AccessLog.query.order_by(AccessLog.timestamp.desc())
         if limit:
@@ -630,6 +695,8 @@ def auto_sequence_location_code(location_code: str) -> str:
 @app.route('/api/inventory', methods=['GET', 'POST'])
 def manage_inventory():
     if request.method == 'GET':
+        if not get_auth_user_from_request():
+            return jsonify({'error': 'Unauthorized', 'message': 'Chybějící nebo neplatný bezpečnostní token.'}), 401
         search = request.args.get('search')
         category = request.args.get('category')
         zone = request.args.get('zone')
@@ -652,11 +719,9 @@ def manage_inventory():
         return jsonify([serialize_inventory_item(i) for i in items])
         
     if request.method == 'POST':
-        user = get_auth_user_from_request()
-        if user and not user.is_admin:
-            perms = json.loads(user.permissions or '{}')
-            if perms.get('inventory_edit') is False:
-                return jsonify({'error': 'Forbidden', 'message': 'Chybí oprávnění pro úpravu inventáře.'}), 403
+        denied = check_inventory_edit_permission()
+        if denied:
+            return denied
 
         data = request.json or {}
         raw_location = data.get('location_code', '11-0001')
@@ -681,13 +746,11 @@ def manage_inventory():
 
 @app.route('/api/inventory/<int:item_id>', methods=['PUT', 'DELETE'])
 def manage_single_inventory_item(item_id):
+    denied = check_inventory_edit_permission()
+    if denied:
+        return denied
+
     item = InventoryItem.query.get_or_404(item_id)
-    
-    user = get_auth_user_from_request()
-    if user and not user.is_admin:
-        perms = json.loads(user.permissions or '{}')
-        if perms.get('inventory_edit') is False:
-            return jsonify({'error': 'Forbidden', 'message': 'Chybí oprávnění pro úpravu inventáře.'}), 403
 
     if request.method == 'PUT':
         data = request.json or {}
@@ -712,13 +775,102 @@ def manage_single_inventory_item(item_id):
         db.session.commit()
         return jsonify({'message': 'Item deleted successfully'})
 
+@app.route('/api/inventory/lookup/<path:code>', methods=['GET'])
+@require_auth
+def lookup_inventory_item(code):
+    """Find an item by its QR code or location code (case-insensitive)."""
+    clean_code = code.strip()
+    item = InventoryItem.query.filter(
+        (InventoryItem.qr_code.ilike(clean_code)) |
+        (InventoryItem.location_code.ilike(clean_code))
+    ).first()
+    if not item:
+        return jsonify({'error': 'Not found', 'detail': 'Položka s tímto kódem nebyla nalezena.'}), 404
+    return jsonify(serialize_inventory_item(item))
+
+# --- Label printing via the Brother b-PAC print agent (print_agent.py) ---
+# The agent must be reachable from this server. By default it is expected on the
+# same machine; set PRINT_AGENT_URL (e.g. http://192.168.1.20:5001) otherwise.
+PRINT_AGENT_URL = os.environ.get('PRINT_AGENT_URL', 'http://127.0.0.1:5001').rstrip('/')
+
+def forward_to_print_agent(path: str, payload: dict, timeout: float):
+    """POST a job to the print agent and translate its answer into a Flask response."""
+    url = f"{PRINT_AGENT_URL}{path}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'Content-Type': 'application/json'}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            res_json = json.loads(response.read().decode('utf-8') or '{}')
+    except urllib.error.HTTPError as e:
+        try:
+            err_json = json.loads(e.read().decode('utf-8'))
+            msg = err_json.get('message') or err_json.get('detail') or str(e)
+        except Exception:
+            msg = f"Tiskový agent vrátil chybu HTTP {e.code}."
+        return jsonify({'status': 'error', 'detail': msg}), 400
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return jsonify({
+            'status': 'error',
+            'detail': f"Tiskový agent b-PAC není dostupný na {PRINT_AGENT_URL}. Zkontrolujte, že běží print_agent.py na PC s tiskárnou."
+        }), 503
+    except Exception as ex:
+        return jsonify({'status': 'error', 'detail': f"Chyba tisku: {ex}"}), 500
+
+    if res_json.get('success'):
+        return jsonify({'status': 'success', 'message': res_json.get('message')}), 200
+    return jsonify({'status': 'error', 'detail': res_json.get('message', 'Tiskový agent b-PAC ohlásil chybu.')}), 400
+
+@app.route('/api/inventory/<int:item_id>/print-label', methods=['POST'])
+@require_auth
+def print_inventory_label(item_id):
+    item = InventoryItem.query.get_or_404(item_id)
+    tape_size = request.args.get('tape_size', '18mm')
+    if tape_size not in ('18mm', '9mm'):
+        return jsonify({'status': 'error', 'detail': 'Neplatná šířka pásky (18mm nebo 9mm).'}), 400
+    payload = {
+        'title': item.title,
+        'location_code': item.location_code,
+        'qr_code': item.qr_code or item.location_code,
+        'category': item.category or 'General',
+        'tape_size': tape_size
+    }
+    return forward_to_print_agent('/print-label', payload, timeout=8)
+
+@app.route('/api/inventory/print-queue', methods=['POST'])
+@require_auth
+def print_inventory_queue():
+    items = (request.json or {}).get('items') or []
+    if not items:
+        return jsonify({'status': 'error', 'detail': 'Tisková fronta je prázdná.'}), 400
+    return forward_to_print_agent('/print-queue', {'items': items}, timeout=15)
+
+@app.route('/api/inventory/printer-status', methods=['GET'])
+@require_auth
+def get_printer_status():
+    try:
+        req = urllib.request.Request(f"{PRINT_AGENT_URL}/status")
+        with urllib.request.urlopen(req, timeout=2) as response:
+            res_data = json.loads(response.read().decode('utf-8') or '{}')
+            if res_data.get('bpac_available'):
+                return jsonify({'available': True, 'message': 'Driver b-PAC připraven'})
+            return jsonify({'available': False, 'message': res_data.get('detail', 'Driver nenainstalován')})
+    except Exception:
+        return jsonify({'available': False, 'message': 'Tiskový agent není dostupný'})
+
 @app.route('/api/inventory/categories', methods=['GET'])
+@require_auth
 def get_inventory_categories():
     categories = db.session.query(InventoryItem.category).distinct().all()
     return jsonify([c[0] for c in categories if c[0]])
 
 @app.route('/api/inventory/categories/<string:category_name>', methods=['DELETE'])
 def delete_inventory_category(category_name):
+    denied = check_inventory_edit_permission()
+    if denied:
+        return denied
     clean_cat = category_name.strip()
     if clean_cat.lower() in ["general", "all", "všechny"]:
         return jsonify({'error': 'Nelze smazat výchozí systémovou kategorii.'}), 400
@@ -728,6 +880,7 @@ def delete_inventory_category(category_name):
     return jsonify({'status': 'success', 'message': f"Kategorie '{clean_cat}' byla smazána."})
 
 @app.route('/api/logs/export', methods=['GET'])
+@require_perm('view_logs')
 def export_logs():
     """Exports all access logs to a CSV file."""
     import io

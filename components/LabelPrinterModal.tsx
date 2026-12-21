@@ -78,7 +78,8 @@ export const LabelPrinterModal: React.FC<LabelPrinterModalProps> = ({
             const res = await fetch(`/api/inventory/${item.id}/print-label?tape_size=${tapeSize}`, {
                 method: 'POST',
                 headers: {
-                    'Content-Type': 'application/json'
+                    'Content-Type': 'application/json',
+                    ...(localStorage.getItem('gypri_auth_token') ? { 'Authorization': `Bearer ${localStorage.getItem('gypri_auth_token')}` } : {})
                 }
             });
 

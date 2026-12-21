@@ -51,6 +51,29 @@ export const LogsViewer: React.FC<LogsViewerProps> = ({ user, logs, onRefresh })
         setSelectedDate('');
     };
 
+    const handleExportCsv = async () => {
+        try {
+            const token = localStorage.getItem('gypri_auth_token');
+            const response = await fetch('/api/logs/export', {
+                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+            });
+            if (!response.ok) {
+                throw new Error(`Export selhal (Status ${response.status})`);
+            }
+            const blob = await response.blob();
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = 'access_logs.csv';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            URL.revokeObjectURL(url);
+        } catch (error) {
+            console.error('Error exporting logs:', error);
+        }
+    };
+
     const handleDeleteAllLogs = async () => {
         try {
             const token = localStorage.getItem('gypri_auth_token');
@@ -115,10 +138,10 @@ export const LogsViewer: React.FC<LogsViewerProps> = ({ user, logs, onRefresh })
                     Vymazat filtry
                 </button>
                 <div className="ml-auto flex items-center gap-2">
-                    <a href="/api/logs/export" download="access_logs.csv" className="flex items-center gap-2 px-4 py-2 text-xs font-bold text-black bg-brand-teal hover:bg-brand-teal-hover rounded-xl shadow transition">
+                    <button type="button" onClick={handleExportCsv} className="flex items-center gap-2 px-4 py-2 text-xs font-bold text-black bg-brand-teal hover:bg-brand-teal-hover rounded-xl shadow transition">
                         <DownloadIcon className="h-4 w-4" />
                         Exportovat CSV
-                    </a>
+                    </button>
                     {(user.is_admin || user.permissions.erase_logs) && (
                         <button onClick={() => setIsConfirmModalOpen(true)} className="flex items-center gap-2 px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl transition">
                             <TrashIcon className="h-4 w-4" />

@@ -217,7 +217,7 @@ const App: React.FC = () => {
         // 2. Fallback via server API route
         const res = await fetch(`${API_BASE_URL}/api/inventory/print-queue`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getAuthHeaders(),
             body: JSON.stringify({ items: payloadItems })
         });
 
@@ -705,7 +705,7 @@ const App: React.FC = () => {
 
         // 2. Fallback to API lookup
         try {
-            const res = await fetch(`${API_BASE_URL}/api/inventory/lookup/${encodeURIComponent(clean)}`);
+            const res = await fetch(`${API_BASE_URL}/api/inventory/lookup/${encodeURIComponent(clean)}`, { headers: getAuthHeaders() });
             if (res.ok) {
                 return await res.json();
             }
@@ -815,14 +815,15 @@ const App: React.FC = () => {
     const handleDeleteCategory = async (categoryName: string) => {
         try {
             const res = await fetch(`${API_BASE_URL}/api/inventory/categories/${encodeURIComponent(categoryName)}`, {
-                method: 'DELETE'
+                method: 'DELETE',
+                headers: getAuthHeaders()
             });
-            const data = await res.json();
+            const data = await res.json().catch(() => ({}));
             if (res.ok) {
                 showToast(data.message || `Kategorie '${categoryName}' byla smazána.`, 'success');
                 await fetchAllData();
             } else {
-                showToast(data.detail || 'Chyba při mazání kategorie.', 'error');
+                showToast(data.detail || data.message || 'Chyba při mazání kategorie.', 'error');
             }
         } catch (e: any) {
             showToast('Nepodařilo se připojit k backendu.', 'error');
