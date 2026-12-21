@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { LockClosedIcon, LockOpenIcon } from './icons';
+import { triggerHaptic } from '../mobile';
 
 interface SlideToUnlockButtonProps {
     onUnlock: () => Promise<void>;
@@ -21,7 +22,15 @@ export const SlideToUnlockButton: React.FC<SlideToUnlockButtonProps> = ({
     const startXRef = useRef<number>(0);
     const hasVibratedRef = useRef<boolean>(false);
 
+    const unlockInFlightRef = useRef<boolean>(false);
+
     const handleSize = 44; // 44px circular handle
+
+    // One easing for knob and fill so they move together. No overshoot: a curve that
+    // goes past 1 makes the knob swing below 0 on the way back and clip into the left edge.
+    const SETTLE_TRANSITION_MS = 450;
+    const SETTLE_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+    const RETURN_DELAY_MS = 1200; // how long the unlocked state stays visible before returning
 
     const getMaxSlide = () => {
         if (!trackRef.current) return 200;
@@ -31,50 +40,21 @@ export const SlideToUnlockButton: React.FC<SlideToUnlockButtonProps> = ({
     const currentMax = getMaxSlide();
     const progress = currentMax > 0 ? Math.min(1, Math.max(0, dragX / currentMax)) : 0;
 
-    // Web Audio API tactile haptic tick fallback (works on iOS Safari & devices without physical vibrate API)
-    const playHapticTick = () => {
-        try {
-            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-            if (!AudioCtx) return;
-            const ctx = new AudioCtx();
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(160, ctx.currentTime);
-            osc.frequency.exponentialRampToValueAtTime(45, ctx.currentTime + 0.09);
-            gain.gain.setValueAtTime(0.35, ctx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.09);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start();
-            osc.stop(ctx.currentTime + 0.09);
-        } catch (e) {}
-    };
-
+    // Vibration only, no sound: native haptics inside the Android app (Capacitor),
+    // navigator.vibrate in mobile browsers. Desktop and iOS Safari simply do nothing.
     const triggerHapticFeedback = () => {
-        // 1. Hardware Vibrate API for Android / Chrome / Edge
-        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-            try {
-                navigator.vibrate([100, 50, 100]);
-            } catch (e) {}
-        }
-        // 2. Synthesized Audio Haptic Tick for iOS Safari & browsers blocking navigator.vibrate
-        playHapticTick();
+        triggerHaptic('success');
     };
 
     // Start Drag (Touch or Mouse)
     const startDrag = (clientX: number) => {
-        if (isUnlocked || isUnlockingLoading) return;
+        if (isUnlocked || isUnlockingLoading || unlockInFlightRef.current) return;
         setIsDragging(true);
         hasVibratedRef.current = false;
         startXRef.current = clientX - dragX;
 
-        // CRITICAL: Call navigator.vibrate DIRECTLY inside user touch gesture to unlock browser vibration permission!
-        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-            try {
-                navigator.vibrate(15);
-            } catch (e) {}
-        }
+        // Short tick on grab. Called directly inside the touch gesture so browsers allow vibration.
+        triggerHaptic('light');
     };
 
     const moveDrag = (clientX: number) => {
@@ -125,6 +105,9 @@ export const SlideToUnlockButton: React.FC<SlideToUnlockButtonProps> = ({
     }, [isDragging, dragX]);
 
     const triggerUnlock = async (maxPos: number) => {
+        // Several move events can arrive before React re-renders; only unlock once.
+        if (unlockInFlightRef.current) return;
+        unlockInFlightRef.current = true;
         setIsDragging(false);
         setDragX(maxPos);
         setIsUnlocked(true);
@@ -136,11 +119,12 @@ export const SlideToUnlockButton: React.FC<SlideToUnlockButtonProps> = ({
             console.error('Unlock error:', err);
         } finally {
             setIsUnlockingLoading(false);
-            // Snappy fast return: wait only 700ms after unlock finishes, then spring back to start!
+            // Hold the unlocked state briefly, then glide back to the start.
             setTimeout(() => {
                 setIsUnlocked(false);
                 setDragX(0);
-            }, 700);
+                setTimeout(() => { unlockInFlightRef.current = false; }, SETTLE_TRANSITION_MS);
+            }, RETURN_DELAY_MS);
         }
     };
 
@@ -149,36 +133,34 @@ export const SlideToUnlockButton: React.FC<SlideToUnlockButtonProps> = ({
             {/* Slide-to-Unlock Round Pill Track */}
             <div
                 ref={trackRef}
-                className={`relative w-full h-[52px] min-w-[240px] sm:min-w-[320px] md:min-w-[360px] rounded-full p-1 flex items-center select-none overflow-hidden transition-colors duration-300 ${
+                className={`relative w-full h-[52px] min-w-[240px] sm:min-w-[320px] md:min-w-[360px] rounded-full p-1 flex items-center select-none overflow-hidden transition-colors duration-300 border ${
                     isUnlocked
-                        ? 'bg-emerald-950/60 border border-emerald-500/50 shadow-[0_0_15px_rgba(16,185,129,0.3)]'
-                        : 'bg-[#181d24] border border-[#3aa398]/40 shadow-inner'
+                        ? 'bg-emerald-950/40 border-emerald-500/40'
+                        : 'bg-[#181d24] border-[#3aa398]/30'
                 }`}
             >
                 {/* Active Fill Trail */}
                 <div
-                    className={`absolute left-1 top-1 bottom-1 rounded-full transition-all ${
-                        isUnlocked
-                            ? 'bg-emerald-500/30 border border-emerald-500/30'
-                            : 'bg-gradient-to-r from-[#3aa398]/10 via-[#3aa398]/25 to-[#3aa398]/50'
+                    className={`absolute left-1 top-1 bottom-1 rounded-full ${
+                        isUnlocked ? 'bg-emerald-500/25' : 'bg-[#3aa398]/20'
                     }`}
                     style={{
                         width: `${dragX + handleSize}px`,
-                        transition: isDragging ? 'none' : 'width 0.25s cubic-bezier(0.2, 0.8, 0.2, 1)'
+                        transition: isDragging
+                            ? 'background-color 0.3s'
+                            : `width ${SETTLE_TRANSITION_MS}ms ${SETTLE_EASING}, background-color 0.3s`
                     }}
                 />
 
-                {/* Shimmer Text & Chevron Arrow Guide */}
+                {/* Label & Chevron Guide */}
                 {!isUnlocked && (
                     <div 
-                        className="absolute inset-0 flex items-center justify-center pointer-events-none pl-14 pr-4 transition-opacity duration-200"
+                        className="absolute inset-0 flex items-center justify-center pointer-events-none pl-14 pr-4"
                         style={{ opacity: Math.max(0, 1 - progress * 1.8) }}
                     >
                         <div className="flex items-center gap-1.5 font-bold text-xs tracking-wide text-gray-300 whitespace-nowrap overflow-hidden">
-                            <span className="bg-gradient-to-r from-gray-400 via-white to-gray-400 bg-clip-text text-transparent animate-pulse whitespace-nowrap">
-                                {label}
-                            </span>
-                            <span className="text-[#3aa398] font-mono font-black animate-pulse whitespace-nowrap">›››</span>
+                            <span className="whitespace-nowrap">{label}</span>
+                            <span className="text-[#3aa398] font-mono font-black whitespace-nowrap">›››</span>
                         </div>
                     </div>
                 )}
@@ -189,12 +171,14 @@ export const SlideToUnlockButton: React.FC<SlideToUnlockButtonProps> = ({
                     onTouchStart={(e) => startDrag(e.touches[0].clientX)}
                     style={{
                         transform: `translateX(${dragX}px)`,
-                        transition: isDragging ? 'none' : 'transform 0.25s cubic-bezier(0.18, 0.89, 0.32, 1.28)'
+                        transition: isDragging
+                            ? 'background-color 0.3s'
+                            : `transform ${SETTLE_TRANSITION_MS}ms ${SETTLE_EASING}, background-color 0.3s`
                     }}
-                    className={`relative z-10 w-[44px] h-[44px] rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing transition-all duration-300 shrink-0 ${
+                    className={`relative z-10 w-[44px] h-[44px] rounded-full flex items-center justify-center cursor-grab active:cursor-grabbing shrink-0 touch-none ${
                         isUnlocked
-                            ? 'bg-emerald-400 text-black shadow-[0_0_12px_rgba(52,211,153,0.8)] scale-105'
-                            : 'bg-[#3aa398] text-black shadow-[0_0_10px_rgba(58,163,152,0.4)] hover:bg-[#46c2b5]'
+                            ? 'bg-emerald-400 text-black'
+                            : 'bg-[#3aa398] text-black hover:bg-[#46c2b5]'
                     }`}
                 >
                     {isUnlocked ? (

@@ -82,7 +82,7 @@ export const setBiometricRequired = (required: boolean): void => {
 };
 
 // Tactile Haptic Vibration
-export const triggerHaptic = async (type: 'success' | 'warning' | 'error' | 'heavy' = 'heavy'): Promise<void> => {
+export const triggerHaptic = async (type: 'success' | 'warning' | 'error' | 'heavy' | 'light' = 'heavy'): Promise<void> => {
     try {
         if (isNativeMobileApp()) {
             if (type === 'success') {
@@ -91,6 +91,8 @@ export const triggerHaptic = async (type: 'success' | 'warning' | 'error' | 'hea
                 await Haptics.notification({ type: NotificationType.Warning });
             } else if (type === 'error') {
                 await Haptics.notification({ type: NotificationType.Error });
+            } else if (type === 'light') {
+                await Haptics.impact({ style: ImpactStyle.Light });
             } else {
                 await Haptics.impact({ style: ImpactStyle.Heavy });
             }
@@ -105,6 +107,8 @@ export const triggerHaptic = async (type: 'success' | 'warning' | 'error' | 'hea
             navigator.vibrate([80, 40, 100]);
         } else if (type === 'error') {
             navigator.vibrate([150, 60, 150]);
+        } else if (type === 'light') {
+            navigator.vibrate(15);
         } else {
             navigator.vibrate(100);
         }
