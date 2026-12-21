@@ -4,9 +4,10 @@ import { InventoryItem, User } from '../types';
 import {
     InventoryIcon, SearchIcon, PlusIcon,
     PrinterIcon, FilterIcon, TrashIcon, EditIcon,
-    ArrowUpRight, ChevronRightIcon, CloseIcon, CheckSquareIcon
+    ArrowUpRight, ChevronRightIcon, CloseIcon, CheckSquareIcon, MapPinIcon
 } from './icons';
 import { parseLocationCode, formatLocationCode, getNextSequenceForItem } from '../locationParser';
+import { ArrowUpDown, ChevronDown, X } from 'lucide-react';
 import { LabelPrinterModal } from './LabelPrinterModal';
 import { ConfirmationModal } from './ConfirmationModal';
 
@@ -26,6 +27,44 @@ interface InventoryCatalogProps {
     isPrinterAvailable?: boolean;
 }
 
+const pluralizeItems = (n: number): string => {
+    if (n === 1) return 'položka';
+    if (n >= 2 && n <= 4) return 'položky';
+    return 'položek';
+};
+
+interface FilterSelectProps {
+    icon: React.ReactNode;
+    value: string;
+    onChange: (value: string) => void;
+    isActive: boolean;
+    label: string;
+    compact?: boolean;
+    children: React.ReactNode;
+}
+
+// Native <select> (keeps the phone's own picker) styled to match the search field:
+// icon on the left, custom chevron on the right, teal outline while a filter is active.
+const FilterSelect: React.FC<FilterSelectProps> = ({ icon, value, onChange, isActive, label, compact, children }) => (
+    <div className={`relative min-w-0 ${compact ? 'shrink-0' : 'lg:w-52'}`}>
+        <span className={`absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none ${isActive ? 'text-brand-teal' : 'text-gray-500'}`}>
+            {icon}
+        </span>
+        <select
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            aria-label={label}
+            title={label}
+            className={`appearance-none w-full ${compact ? 'h-8 text-xs' : 'h-10 text-sm'} pl-9 pr-8 rounded-xl bg-brand-darker border truncate cursor-pointer focus:outline-none focus:border-brand-teal transition-colors ${
+                isActive ? 'border-brand-teal/60 text-white' : 'border-brand-border text-gray-300 hover:border-gray-500'
+            }`}
+        >
+            {children}
+        </select>
+        <ChevronDown className="absolute right-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-500 pointer-events-none" />
+    </div>
+);
+
 export const InventoryCatalog: React.FC<InventoryCatalogProps> = ({
     items = [],
     user,
@@ -43,6 +82,8 @@ export const InventoryCatalog: React.FC<InventoryCatalogProps> = ({
 }) => {
     const [search, setSearch] = useState('');
     const [selectedCategory, setSelectedCategory] = useState('ALL');
+    // Location filter: 'ALL', 'R4' (whole rack 4), 'R4S1' (rack 4, sector 1 = codes 41-xxxx) or 'OTHER' (unparseable code)
+    const [selectedLocation, setSelectedLocation] = useState('ALL');
     const [sortBy, setSortBy] = useState<'name-asc' | 'name-desc' | 'category' | 'location'>('name-asc');
     const [isAddModalOpen, setIsAddModalOpen] = useState(false);
     const [isCategoryManagerOpen, setIsCategoryManagerOpen] = useState(false);
@@ -78,7 +119,20 @@ export const InventoryCatalog: React.FC<InventoryCatalogProps> = ({
             const matchesCategory =
                 selectedCategory === 'ALL' || item.category === selectedCategory;
 
-            return matchesSearch && matchesCategory;
+            let matchesLocation = true;
+            if (selectedLocation !== 'ALL') {
+                const loc = parseLocationCode(item.location_code);
+                if (selectedLocation === 'OTHER') {
+                    matchesLocation = !loc;
+                } else if (!loc) {
+                    matchesLocation = false;
+                } else {
+                    const m = selectedLocation.match(/^R(\d)(?:S(\d))?$/);
+                    matchesLocation = !!m && loc.rack === Number(m[1]) && (m[2] === undefined || loc.sector === Number(m[2]));
+                }
+            }
+
+            return matchesSearch && matchesCategory && matchesLocation;
         });
 
         const sorted = [...filtered];
@@ -98,7 +152,31 @@ export const InventoryCatalog: React.FC<InventoryCatalogProps> = ({
                 sorted.sort((a, b) => a.title.localeCompare(b.title, locale) || a.location_code.localeCompare(b.location_code, locale));
         }
         return sorted;
-    }, [items, search, selectedCategory, sortBy]);
+    }, [items, search, selectedCategory, selectedLocation, sortBy]);
+
+    const hasActiveFilters = search.trim() !== '' || selectedCategory !== 'ALL' || selectedLocation !== 'ALL';
+
+    // Racks and sectors that actually contain items, with counts, for the location filter
+    const locationOptions = useMemo(() => {
+        const racks = new Map<number, { total: number; sectors: Map<number, number> }>();
+        let other = 0;
+        items.forEach((item) => {
+            const loc = parseLocationCode(item.location_code);
+            if (!loc) { other++; return; }
+            const rack = racks.get(loc.rack) || { total: 0, sectors: new Map<number, number>() };
+            rack.total++;
+            rack.sectors.set(loc.sector, (rack.sectors.get(loc.sector) || 0) + 1);
+            racks.set(loc.rack, rack);
+        });
+        const groups = Array.from(racks.entries())
+            .sort(([a], [b]) => a - b)
+            .map(([rack, data]) => ({
+                rack,
+                total: data.total,
+                sectors: Array.from(data.sectors.entries()).sort(([a], [b]) => a - b)
+            }));
+        return { groups, other };
+    }, [items]);
 
     // Unique category names
     const categories = useMemo(() => {
@@ -247,48 +325,102 @@ export const InventoryCatalog: React.FC<InventoryCatalogProps> = ({
             </div>
 
             {/* Filter & Search Bar */}
-            <div className="flex flex-wrap items-center gap-4 bg-brand-dark border border-brand-border p-4 rounded-2xl">
-                <div className="relative flex-1 min-w-[240px]">
-                    <SearchIcon className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-400" />
-                    <input
-                        type="text"
-                        value={search}
-                        onChange={(e) => setSearch(e.target.value)}
-                        placeholder="Hledat název položky nebo kód umístění (např. 12-0001)..."
-                        className="w-full pl-10 pr-4 py-2 bg-brand-darker border border-brand-border rounded-xl text-xs text-white placeholder-gray-400 focus:outline-none focus:border-brand-teal font-mono"
-                    />
+            <div className="bg-brand-dark border border-brand-border rounded-2xl p-3 sm:p-4 space-y-3">
+                <div className="flex flex-col lg:flex-row gap-2.5">
+                    {/* Search */}
+                    <div className="relative flex-1 min-w-0">
+                        <SearchIcon className="absolute left-3.5 top-1/2 -translate-y-1/2 h-4 w-4 text-gray-500 pointer-events-none" />
+                        <input
+                            type="text"
+                            value={search}
+                            onChange={(e) => setSearch(e.target.value)}
+                            placeholder="Hledat název nebo kód"
+                            className="w-full h-10 pl-10 pr-9 bg-brand-darker border border-brand-border rounded-xl text-sm text-white placeholder-gray-500 focus:outline-none focus:border-brand-teal transition-colors"
+                        />
+                        {search && (
+                            <button
+                                type="button"
+                                onClick={() => setSearch('')}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-gray-500 hover:text-white hover:bg-white/5 transition-colors"
+                                aria-label="Vymazat hledání"
+                            >
+                                <X className="h-3.5 w-3.5" />
+                            </button>
+                        )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5 lg:flex lg:w-auto">
+                        {/* Category Select */}
+                        <FilterSelect
+                            icon={<FilterIcon className="h-4 w-4" />}
+                            value={selectedCategory}
+                            onChange={setSelectedCategory}
+                            isActive={selectedCategory !== 'ALL'}
+                            label="Filtrovat podle kategorie"
+                        >
+                            {categories.map(cat => (
+                                <option key={cat} value={cat}>
+                                    {cat === 'ALL' ? 'Kategorie' : cat}
+                                </option>
+                            ))}
+                        </FilterSelect>
+
+                        {/* Location Select */}
+                        <FilterSelect
+                            icon={<MapPinIcon className="h-4 w-4" />}
+                            value={selectedLocation}
+                            onChange={setSelectedLocation}
+                            isActive={selectedLocation !== 'ALL'}
+                            label="Filtrovat podle umístění"
+                        >
+                            <option value="ALL">Umístění</option>
+                            {locationOptions.groups.map(group => (
+                                <optgroup key={group.rack} label={`Regál ${group.rack}`}>
+                                    <option value={`R${group.rack}`}>Regál {group.rack} ({group.total})</option>
+                                    {group.sectors.map(([sector, count]) => (
+                                        <option key={sector} value={`R${group.rack}S${sector}`}>
+                                            Sektor {group.rack}{sector} ({count})
+                                        </option>
+                                    ))}
+                                </optgroup>
+                            ))}
+                            {locationOptions.other > 0 && (
+                                <option value="OTHER">Bez kódu ({locationOptions.other})</option>
+                            )}
+                        </FilterSelect>
+                    </div>
                 </div>
 
-                {/* Category Select */}
-                <div className="flex items-center gap-2">
-                    <FilterIcon className="h-4 w-4 text-gray-400" />
-                    <select
-                        value={selectedCategory}
-                        onChange={(e) => setSelectedCategory(e.target.value)}
-                        className="bg-brand-darker border border-brand-border text-xs rounded-xl px-3 py-2 text-gray-200 focus:outline-none focus:border-brand-teal"
-                    >
-                        {categories.map(cat => (
-                            <option key={cat} value={cat}>
-                                {cat === 'ALL' ? 'Všechny kategorie' : cat}
-                            </option>
-                        ))}
-                    </select>
-                </div>
-
-                {/* Sort Select */}
-                <div className="flex items-center gap-2">
-                    <ArrowUpRight className="h-4 w-4 text-gray-400" />
-                    <select
+                {/* Result count, reset & sort */}
+                <div className="flex items-center justify-between gap-3 pt-3 border-t border-brand-border/60">
+                    <div className="flex items-center gap-3 min-w-0 text-xs">
+                        <span className="text-gray-400 whitespace-nowrap">
+                            <span className="text-white font-bold">{filteredItems.length}</span> {pluralizeItems(filteredItems.length)}
+                        </span>
+                        {hasActiveFilters && (
+                            <button
+                                type="button"
+                                onClick={() => { setSearch(''); setSelectedCategory('ALL'); setSelectedLocation('ALL'); }}
+                                className="inline-flex items-center gap-1 text-brand-teal hover:text-brand-teal-hover font-semibold whitespace-nowrap transition-colors"
+                            >
+                                <X className="h-3.5 w-3.5" />
+                                Zrušit filtry
+                            </button>
+                        )}
+                    </div>
+                    <FilterSelect
+                        icon={<ArrowUpDown className="h-4 w-4" />}
                         value={sortBy}
-                        onChange={(e) => setSortBy(e.target.value as typeof sortBy)}
-                        className="bg-brand-darker border border-brand-border text-xs rounded-xl px-3 py-2 text-gray-200 focus:outline-none focus:border-brand-teal"
-                        title="Řadit položky"
+                        onChange={(v) => setSortBy(v as typeof sortBy)}
+                        isActive={false}
+                        label="Řadit položky"
+                        compact
                     >
-                        <option value="name-asc">Název (A–Z)</option>
-                        <option value="name-desc">Název (Z–A)</option>
-                        <option value="category">Kategorie (A–Z)</option>
-                        <option value="location">Umístění (ID)</option>
-                    </select>
+                        <option value="name-asc">Název A–Z</option>
+                        <option value="name-desc">Název Z–A</option>
+                        <option value="category">Kategorie</option>
+                        <option value="location">Umístění</option>
+                    </FilterSelect>
                 </div>
             </div>
 
