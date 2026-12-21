@@ -21,7 +21,12 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
     const [isLoading, setIsLoading] = useState(false);
 
     const [googleClientId, setGoogleClientId] = useState(() => (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID || localStorage.getItem('gypri_google_client_id') || '');
-    const [showPasswordForm, setShowPasswordForm] = useState<boolean>(() => !googleClientId);
+    // Until the server config arrives we don't know whether Google login exists. If we
+    // have no cached Client ID we hold the layout (fixed-height placeholder, form hidden)
+    // instead of rendering one variant and then swapping it, which made the card jump.
+    const [isConfigResolved, setIsConfigResolved] = useState<boolean>(() => !!googleClientId);
+    const [showPasswordForm, setShowPasswordForm] = useState<boolean>(false);
+    const [isGoogleButtonReady, setIsGoogleButtonReady] = useState<boolean>(false);
     const googleBtnRef = useRef<HTMLDivElement>(null);
 
     // Fetch server-configured Google Client ID automatically so mobile devices & all browsers render Google Login
@@ -29,14 +34,20 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         fetch('/api/config')
             .then(res => res.json())
             .then(data => {
-                if (data?.google_client_id) {
-                    const cid = data.google_client_id.trim();
-                    setGoogleClientId(cid);
+                const cid = (data?.google_client_id || '').trim();
+                if (cid) {
                     localStorage.setItem('gypri_google_client_id', cid);
-                    setShowPasswordForm(false);
+                } else {
+                    localStorage.removeItem('gypri_google_client_id');
+                    setShowPasswordForm(true);
                 }
+                setGoogleClientId(cid);
             })
-            .catch(() => {});
+            .catch(() => {
+                // Server config unreachable: keep any cached ID, otherwise fall back to password login
+                if (!googleClientId) setShowPasswordForm(true);
+            })
+            .finally(() => setIsConfigResolved(true));
     }, []);
 
     const handleGoogleCredential = async (credential: string) => {
@@ -82,39 +93,47 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
 
     const isAndroidNative = typeof (window as any).AndroidGoogleAuth !== 'undefined';
 
-    useEffect(() => {
-        // Initialize native Google OAuth directly on login screen if Client ID is configured
-        if (googleClientId && googleBtnRef.current && !isAndroidNative) {
-            const renderGoogleButton = () => {
-                if (window.google?.accounts?.id && googleBtnRef.current) {
-                    try {
-                        googleBtnRef.current.innerHTML = '';
-                        window.google.accounts.id.initialize({
-                            client_id: googleClientId.trim(),
-                            callback: (response: any) => {
-                                if (response?.credential) {
-                                    handleGoogleCredential(response.credential);
-                                }
-                            }
-                        });
-                        const btnWidth = Math.min(Math.max(window.innerWidth - 64, 250), 320);
-                        window.google.accounts.id.renderButton(googleBtnRef.current, {
-                            theme: 'filled_blue',
-                            size: 'large',
-                            width: btnWidth,
-                            text: 'signin_with'
-                        });
-                    } catch (e) {
-                        console.warn('Google GSI init notice:', e);
-                    }
-                }
-            };
+    // Google's button iframe is rendered into a box of fixed size, so the card never
+    // changes height when it loads. Render exactly once, as soon as the GSI script is ready.
+    const googleBtnWidth = typeof window !== 'undefined' ? Math.min(Math.max(window.innerWidth - 64, 250), 320) : 320;
 
-            renderGoogleButton();
-            // Retry briefly if Google script hasn't loaded yet on slow mobile connections
-            const timer = setTimeout(renderGoogleButton, 800);
-            return () => clearTimeout(timer);
-        }
+    useEffect(() => {
+        if (!googleClientId || isAndroidNative) return;
+        setIsGoogleButtonReady(false);
+        let attempts = 0;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const renderGoogleButton = () => {
+            const container = googleBtnRef.current;
+            if (!window.google?.accounts?.id || !container) {
+                // GSI script loads async; poll briefly (up to ~15 s on slow mobile connections)
+                if (attempts++ < 150) timer = setTimeout(renderGoogleButton, 100);
+                return;
+            }
+            try {
+                container.innerHTML = '';
+                window.google.accounts.id.initialize({
+                    client_id: googleClientId.trim(),
+                    callback: (response: any) => {
+                        if (response?.credential) {
+                            handleGoogleCredential(response.credential);
+                        }
+                    }
+                });
+                window.google.accounts.id.renderButton(container, {
+                    theme: 'filled_blue',
+                    size: 'large',
+                    width: googleBtnWidth,
+                    text: 'signin_with'
+                });
+                setIsGoogleButtonReady(true);
+            } catch (e) {
+                console.warn('Google GSI init notice:', e);
+            }
+        };
+
+        renderGoogleButton();
+        return () => { if (timer) clearTimeout(timer); };
     }, [googleClientId]);
 
     const handleSubmit = async (e: FormEvent) => {
@@ -163,7 +182,9 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
 
                 {/* Google Sign In Section */}
                 <div className="pt-2">
-                    {googleClientId ? (
+                    {!isConfigResolved ? (
+                        <div className="h-[44px]" aria-hidden="true" />
+                    ) : googleClientId ? (
                         isAndroidNative ? (
                             <button
                                 type="button"
@@ -183,8 +204,16 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
                                 <span>Pokračovat s účtem Google</span>
                             </button>
                         ) : (
-                            <div className="flex justify-center min-h-[44px]">
-                                <div ref={googleBtnRef}></div>
+                            <div className="flex justify-center h-[44px]">
+                                <div className="relative h-[44px] overflow-hidden" style={{ width: googleBtnWidth }}>
+                                    {!isGoogleButtonReady && (
+                                        <div className="absolute inset-0 rounded bg-brand-darker border border-brand-border/60 animate-pulse" aria-hidden="true" />
+                                    )}
+                                    <div
+                                        ref={googleBtnRef}
+                                        className={`h-[44px] transition-opacity duration-200 ${isGoogleButtonReady ? 'opacity-100' : 'opacity-0'}`}
+                                    ></div>
+                                </div>
                             </div>
                         )
                     ) : (
@@ -197,7 +226,7 @@ const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
                 </div>
 
                 {/* Collapsible Password Login Toggle */}
-                <div className="pt-1 text-center">
+                <div className={`pt-1 text-center ${isConfigResolved ? '' : 'invisible'}`}>
                     <button
                         type="button"
                         onClick={() => setShowPasswordForm(!showPasswordForm)}

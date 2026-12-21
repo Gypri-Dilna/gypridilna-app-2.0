@@ -983,7 +983,18 @@ const App: React.FC = () => {
                 className="fixed -bottom-48 -left-48 w-[850px] h-[850px] pointer-events-none opacity-30 mix-blend-screen select-none z-0" 
             />
 
-            {isAuthenticated && user ? (
+            {isAuthChecking ? (
+                <div className="min-h-screen bg-brand-bg flex flex-col items-center justify-center p-4 relative z-10 select-none">
+                    <div className="flex flex-col items-center gap-4 animate-pulse">
+                        <div className="p-4 bg-brand-teal/10 rounded-2xl border border-brand-teal/30">
+                            <Logo variant="light" className="h-12 w-auto" />
+                        </div>
+                        <span className="font-black text-xl tracking-tight lowercase">
+                            <span className="text-white">gypri</span> <span className="text-brand-teal">dílna</span>
+                        </span>
+                    </div>
+                </div>
+            ) : isAuthenticated && user ? (
                 <div className="flex flex-col md:flex-row min-h-screen relative z-10">
                     <Header
                         activeTab={activeTab}
@@ -1019,17 +1030,6 @@ const App: React.FC = () => {
                             showToast={showToast}
                         />
                     )}
-                </div>
-            ) : isAuthChecking ? (
-                <div className="min-h-screen bg-brand-bg flex flex-col items-center justify-center p-4 relative z-10 select-none">
-                    <div className="flex flex-col items-center gap-4 animate-pulse">
-                        <div className="p-4 bg-brand-teal/10 rounded-2xl border border-brand-teal/30">
-                            <Logo variant="light" className="h-12 w-auto" />
-                        </div>
-                        <span className="font-black text-xl tracking-tight lowercase">
-                            <span className="text-white">gypri</span> <span className="text-brand-teal">dílna</span>
-                        </span>
-                    </div>
                 </div>
             ) : (
                 <div className="relative z-10">

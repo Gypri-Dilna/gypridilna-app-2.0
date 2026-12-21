@@ -44,3 +44,6 @@ scratch/
 
 # Server JWT signing key (generated on first start)
 jwt_secret.key
+
+# Local Python virtualenv
+.venv/
